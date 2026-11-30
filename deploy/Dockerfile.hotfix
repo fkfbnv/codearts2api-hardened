@@ -1,12 +1,19 @@
 # 热修部署：在现有镜像上直接替换二进制，不走完整构建。
 # 用法（在云机 repo 根目录）：
-#   1. 本地交叉编译：GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go build -buildvcs=false -trimpath -o codearts2api ./cmd/server
-#   2. 把二进制 scp 到云机 repo 根目录
+#   1. 本地交叉编译：GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go build -buildvcs=false -trimpath -o codearts2api-linux ./cmd/server
+#   2. 把二进制 scp 到云机 repo 根目录，文件名必须叫 codearts2api-linux
+#      （云端构建目录里 11-27 的同名旧件不会自动清，务必确认 sha256 再 build）
 #   3. docker build -f deploy/Dockerfile.hotfix -t codearts2api-hardened-main-codearts2api .
+#      （云端 repo 根目录也有一份同名 Dockerfile.hotfix，两份保持一致）
 #   4. docker compose up -d --no-build --force-recreate
+#   5. 验证进的是新二进制：
+#      docker exec codearts2api grep -ac recent-requests.jsonl /usr/local/bin/codearts2api  # 应=1
 #
-# 坑：Dockerfile COPY 会丢执行位，必须 chmod 755，否则容器起不来
-# （executable file not found in $PATH）。2026-11-27 实测。
+# 坑1：Dockerfile COPY 会丢执行位，必须 chmod 755，否则容器起不来
+#      （executable file not found in $PATH）。2026-11-27 实测。
+# 坑2：binary 装在 /usr/local/bin/codearts2api（PATH 里），不是 /app 下。
+#      2026-11-30 实测：COPY 目标写错文件名会静默打进构建目录里的旧件，
+#      容器照常起、实弹照常 200，只有新功能不生效。
 FROM codearts2api-hardened-main-codearts2api
-COPY codearts2api /app/codearts2api
-RUN chmod 755 /app/codearts2api
+COPY codearts2api-linux /usr/local/bin/codearts2api
+RUN chmod 755 /usr/local/bin/codearts2api
