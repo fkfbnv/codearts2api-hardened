@@ -140,6 +140,11 @@ type Client struct {
 	// 0 表示用 DefaultChatBodyLimit。账号池在创建 Client 时按配置注入。
 	MaxChatBodyBytes int64
 
+	// AutoTrimMedia 超限时先按「最旧的先丢」裁剪内联图片/视频分片，降到线内才发。
+	// 降不下来（或没有媒体可丢）仍回 BodyLimitError。零值 false = 旧的硬拦截行为，
+	// 便于灰度与回滚；配置项 auto_trim_media 控制。
+	AutoTrimMedia bool
+
 	// 分来源失败退避：同一账号的 builtin/福利接口打不通时短期内不再重试，
 	// 避免每次 /v1/models 刷新都空等超时。
 	srcMu   sync.Mutex
@@ -635,7 +640,29 @@ func (c *Client) sendChatV2(ctx context.Context, body map[string]any, traceID st
 		limit = DefaultChatBodyLimit
 	}
 	if int64(len(raw)) > limit {
-		return nil, &BodyLimitError{Limit: limit, Actual: int64(len(raw))}
+		if !c.AutoTrimMedia {
+			return nil, &BodyLimitError{Limit: limit, Actual: int64(len(raw))}
+		}
+		// 开自动让路后分两步，优先保住信息、实在不行才丢：
+		//   1) 降采样+重编码：把每张内联图压小（信息变糊，不消失）。逐级加狠，
+		//      任一级进线就停——能保住就别压太狠。
+		//   2) 仍超限才丢最旧的图，换成占位文本。
+		// 典型成因是 Agent 会话把每张截图都留在历史里（每次 Read 一张 150–200KB），
+		// 而最新的图往往正是模型当前要看的那张。
+		original := int64(len(raw))
+		var dropped, shrunk int
+		out, shrunk, rawOK := shrinkToLimit(body, limit, raw)
+		if rawOK {
+			raw = out
+			Log("%s (trace=%s limit=%d)", describeShrink(original, int64(len(raw)), shrunk), traceID, limit)
+		} else {
+			trimmed, n, ok := trimInlineMedia(body, limit, raw)
+			if !ok {
+				return nil, &BodyLimitError{Limit: limit, Actual: original}
+			}
+			raw, dropped = trimmed, n
+			Log("%s (trace=%s limit=%d)", describeTrim(original, int64(len(raw)), dropped), traceID, limit)
+		}
 	}
 	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, c.chatEndpoint(), bytes.NewReader(raw))
 	if err != nil {

@@ -418,12 +418,27 @@ func richerModel(cur, next ModelInfo) ModelInfo {
 	return keep
 }
 
-// betterModel 报告 a 是否比 b 更值得保留：优先带参数，其次保留精确大小写。
+// betterModel 报告 a 是否比 b 更值得保留。
+//
+// 只比参数完整度：大小写不再参与择优。上游 InferHub 注册 ID 以 builtin
+// （/v1/model/builtin）为准，agent-center 给的是显示名（DeepSeek-V4.1-Flash），
+// 拿显示名去调上游会回 TM.000010051「无权调用该模型」。因此由 MergeModels
+// 的入参顺序决定 ID 形态（registerFirst 把 builtin 排在最前）。
 func betterModel(a, b ModelInfo) bool {
 	if (a.ContextWindow > 0) != (b.ContextWindow > 0) {
 		return a.ContextWindow > 0
 	}
-	return a.ID != strings.ToLower(a.ID) && b.ID == strings.ToLower(b.ID)
+	return false
+}
+
+// registerFirst 把优先采信来源的模型条目挪到最前，让 MergeModels 先看到它们。
+func registerFirst(primary, rest []ModelInfo) []ModelInfo {
+	if len(primary) == 0 {
+		return rest
+	}
+	out := make([]ModelInfo, 0, len(primary)+len(rest))
+	out = append(out, primary...)
+	return append(out, rest...)
 }
 
 // FetchModels 拉取指定账号当前可用模型（agent-center + builtin 两路合并），
@@ -442,14 +457,16 @@ func (c *Client) FetchModels(acct *auth.Auth) ([]ModelInfo, error) {
 		SecurityToken:   acct.CloudDragonTok,
 	}
 	accountID := acct.UserID
+	// 顺序即优先级：builtin 是上游自己的模型目录（channel_source=codearts），
+	// ID 就是 InferHub 注册 ID；agent-center 只提供显示名，不能让它的 ID 赢。
 	var sets [][]ModelInfo
-	if infos, err := c.fetchAgentModels(cred); err != nil {
-		Log("agent models: %v", err)
-	} else {
-		sets = append(sets, infos)
-	}
 	if infos, err := c.fetchBuiltinModels(accountID, cred); err != nil {
 		Log("builtin models: %v", err)
+	} else {
+		sets = append(sets, registerFirst(infos, nil))
+	}
+	if infos, err := c.fetchAgentModels(cred); err != nil {
+		Log("agent models: %v", err)
 	} else {
 		sets = append(sets, infos)
 	}
@@ -495,7 +512,7 @@ func (c *Client) fetchAgentModels(cred SignCredential) ([]ModelInfo, error) {
 	}
 	out := make([]ModelInfo, 0, len(detail.Gpts.Models))
 	for _, m := range detail.Gpts.Models {
-		id := firstNonEmpty(m.ModelName, m.ModelID, m.ModelAlias, m.Params.ModelID)
+		id := firstNonEmpty(m.ModelID, m.Params.ModelID, m.ModelName, m.ModelAlias)
 		if id == "" {
 			continue
 		}

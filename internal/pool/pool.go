@@ -66,8 +66,10 @@ type Config struct {
 	// ChatBodyLimitBytes 发往上游 chat-completions 的请求体上限（默认 10MiB）。
 	// 上游超限回 InferHub.001001005（误导性的「参数非法」），网关按此值提前拦截。
 	ChatBodyLimitBytes int64
-	LoginConfig        upstream.LoginConfig // OAuth/refresh 端点；零值使用生产默认
-	CheckinClient      CheckinClient        // 可选活动客户端；nil 使用账号 Client
+	// AutoTrimMedia 超限时按「最旧先丢」裁剪内联图片/视频，而不是直接 413。
+	AutoTrimMedia bool
+	LoginConfig   upstream.LoginConfig // OAuth/refresh 端点；零值使用生产默认
+	CheckinClient CheckinClient        // 可选活动客户端；nil 使用账号 Client
 }
 
 // Pool 账号池。
@@ -78,11 +80,12 @@ type Pool struct {
 	accounts []*Account
 }
 
-// newAccountClient 构造账号的上游客户端，并注入 chat 请求体上限。
+// newAccountClient 构造账号的上游客户端，并注入 chat 请求体上限与媒体裁剪开关。
 // 动态新增账号（WebUI 登录）与热加载都走这里，避免只有启动时的账号带上限。
-func newAccountClient(bodyLimit int64) *upstream.Client {
+func newAccountClient(bodyLimit int64, autoTrim bool) *upstream.Client {
 	c := upstream.New(120 * time.Second)
 	c.MaxChatBodyBytes = bodyLimit
+	c.AutoTrimMedia = autoTrim
 	return c
 }
 
@@ -121,7 +124,7 @@ func New(auths []*auth.Auth, cfg Config, stateFile string) (*Pool, error) {
 			UID:               a.UserID,
 			UserName:          a.UserName,
 			Auth:              a,
-			Client:            newAccountClient(cfg.ChatBodyLimitBytes),
+			Client:            newAccountClient(cfg.ChatBodyLimitBytes, cfg.AutoTrimMedia),
 			maxConcurrent:     cfg.MaxConcurrent,
 			keepaliveLastPing: time.Now(),
 		}
@@ -157,7 +160,7 @@ func (p *Pool) AddAccount(a *auth.Auth) *Account {
 		UID:               a.UserID,
 		UserName:          a.UserName,
 		Auth:              a,
-		Client:            newAccountClient(p.cfg.ChatBodyLimitBytes),
+		Client:            newAccountClient(p.cfg.ChatBodyLimitBytes, p.cfg.AutoTrimMedia),
 		maxConcurrent:     p.cfg.MaxConcurrent,
 		keepaliveLastPing: time.Now(),
 	}
@@ -335,7 +338,7 @@ func (p *Pool) SyncToDir(auths []*auth.Auth) {
 				UID:               a.UserID,
 				UserName:          a.UserName,
 				Auth:              a,
-				Client:            newAccountClient(p.cfg.ChatBodyLimitBytes),
+				Client:            newAccountClient(p.cfg.ChatBodyLimitBytes, p.cfg.AutoTrimMedia),
 				maxConcurrent:     p.cfg.MaxConcurrent,
 				keepaliveLastPing: time.Now(),
 			})

@@ -218,6 +218,22 @@ func (c *Client) Checkin(ctx context.Context, cred SignCredential) (CheckinResul
 	return out, nil
 }
 
+// benignClaimMessage 报告上游「今天已领过 / 次数已上限」这类正常业务提示，
+// 不算账号故障，避免把签到状态整体标红。
+func benignClaimMessage(msg string) bool {
+	for _, kw := range []string{
+		"尚未到达权益刷新时间",
+		"领取次数已达上限",
+		"不可重复领取",
+		"已领取",
+	} {
+		if strings.Contains(msg, kw) {
+			return true
+		}
+	}
+	return false
+}
+
 func (c *Client) claimCreditCampaign(ctx context.Context, cred SignCredential, campaign CreditCampaign, now time.Time) CreditClaimResult {
 	res := CreditClaimResult{CampaignID: campaign.ID, Title: campaign.Title, Status: strings.TrimSpace(campaign.Status), OK: true}
 	if res.Title == "" {
@@ -247,7 +263,12 @@ func (c *Client) claimCreditCampaign(ctx context.Context, cred SignCredential, c
 			"idempotentKey": fmt.Sprintf("claim_%d_%d", campaign.ID, now.UnixMilli()),
 		}, cred)
 		if err != nil {
-			res.OK, res.Message = false, err.Error()
+			msg := err.Error()
+			if benignClaimMessage(msg) {
+				res.Message = msg
+				return res
+			}
+			res.OK, res.Message = false, msg
 			return res
 		}
 		res.Status = "CLAIMED"

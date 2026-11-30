@@ -58,6 +58,14 @@ type Config struct {
 	// 413 request_too_large 并说明原因，不再把误导性文案透传给客户端。
 	// 调大不会让上游接受更大的请求，只影响本地拦截线。
 	UpstreamMaxBodyMB int `json:"upstream_max_body_mb"`
+	// AutoTrimMedia 请求体超过上游上限时，自动从最旧的消息开始把内联图片/视频分片
+	// 换成占位文本，直到降到线内才发；实在降不下来才回 413。
+	//
+	// 为什么默认开：Agent 会话会把每张截图永久留在历史里（每次 Read 一张
+	// 150–200KB base64），长会话必然撞 10MiB，而一旦撞上整个会话就废了
+	// （历史里的图不会自己变少，重试、换号、换模型都一样）。
+	// 用 *bool 区分「没写」与「写了 false」。
+	AutoTrimMedia *bool `json:"auto_trim_media,omitempty"`
 	// SessionHeartbeat 直连路径启用并发会话心跳（默认 true）。上游每账号 3 路
 	// 并发、闸门只认 chat-session/heartbeat 的 busy/idle；不开会话槽位泄漏，
 	// 连发几个请求就撞 TM.00001041。测试环境可显式置 false。
@@ -349,6 +357,11 @@ func (c *Config) normalize() error {
 	if c.UpstreamMaxBodyMB <= 0 {
 		c.UpstreamMaxBodyMB = 10
 	}
+	// 媒体裁剪默认开：超限时丢最旧的图，保住整条会话可继续。
+	if c.AutoTrimMedia == nil {
+		on := true
+		c.AutoTrimMedia = &on
+	}
 	// 心跳默认开。必须与 MaxBodyMB 判断彻底分开：这一行曾经被缩进到上面的
 	// `if c.MaxBodyMB <= 0` 块里，写 max_body_mb 就会静默关掉并发闸。
 	if c.SessionHeartbeat == nil {
@@ -383,5 +396,6 @@ func (c *Config) ToPoolConfig() pool.Config {
 		MaxConcurrent:      c.MaxConcurrent,
 		KeepaliveWindow:    dur,
 		ChatBodyLimitBytes: int64(c.UpstreamMaxBodyMB) << 20,
+		AutoTrimMedia:      c.AutoTrimMedia != nil && *c.AutoTrimMedia,
 	}
 }
