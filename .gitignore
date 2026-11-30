@@ -20,3 +20,4 @@ gw.log
 
 # 本地运行时密钥（勿入库）
 api_key.txt
+drafts/
