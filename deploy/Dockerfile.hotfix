@@ -1,0 +1,12 @@
+# 热修部署：在现有镜像上直接替换二进制，不走完整构建。
+# 用法（在云机 repo 根目录）：
+#   1. 本地交叉编译：GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go build -buildvcs=false -trimpath -o codearts2api ./cmd/server
+#   2. 把二进制 scp 到云机 repo 根目录
+#   3. docker build -f deploy/Dockerfile.hotfix -t codearts2api-hardened-main-codearts2api .
+#   4. docker compose up -d --no-build --force-recreate
+#
+# 坑：Dockerfile COPY 会丢执行位，必须 chmod 755，否则容器起不来
+# （executable file not found in $PATH）。2026-11-27 实测。
+FROM codearts2api-hardened-main-codearts2api
+COPY codearts2api /app/codearts2api
+RUN chmod 755 /app/codearts2api

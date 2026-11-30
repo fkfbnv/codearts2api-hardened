@@ -3,9 +3,11 @@ package server
 import (
 	"bufio"
 	"context"
+	"encoding/json"
 	"errors"
 	"log"
 	"net/http"
+	"os"
 	"strings"
 	"sync"
 	"time"
@@ -99,6 +101,64 @@ func availKey(accountID, model string) string {
 	return keyAccountID(accountID) + "|" + strings.ToLower(model)
 }
 
+// availCachePath 非空时可用性结论随写落盘、随启动恢复（TTL 仍生效，
+// 过期条目读出来仍是 unknown，只是重启后不用从全 unknown 重新摸一遍）。
+var availCachePath string
+
+// setAvailabilityCachePath 设置可用性缓存文件并立即恢复历史结论。
+func setAvailabilityCachePath(path string) {
+	availability.Lock()
+	availCachePath = path
+	availability.Unlock()
+	if path == "" {
+		return
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return // 没有历史文件是正常情况
+	}
+	var disk map[string]availEntryJSON
+	if json.Unmarshal(raw, &disk) != nil {
+		return
+	}
+	availability.Lock()
+	for k, e := range disk {
+		availability.byKey[k] = availEntry{state: availState(e.State), reason: e.Reason, at: e.At}
+	}
+	availability.Unlock()
+}
+
+// availEntryJSON 落盘格式（availState 是私有类型，单独定义序列化形状）。
+type availEntryJSON struct {
+	State  int       `json:"state"`
+	Reason string    `json:"reason,omitempty"`
+	At     time.Time `json:"at"`
+}
+
+// saveAvailabilityLocked 调用方须持有 availability.Lock 之后已释放；
+// 内部重新取锁拷贝再写。写失败只记日志。
+func saveAvailability() {
+	if availCachePath == "" {
+		return
+	}
+	availability.Lock()
+	out := make(map[string]availEntryJSON, len(availability.byKey))
+	for k, e := range availability.byKey {
+		out[k] = availEntryJSON{State: int(e.state), Reason: e.reason, At: e.at}
+	}
+	path := availCachePath
+	availability.Unlock()
+	raw, err := json.Marshal(out)
+	if err != nil {
+		return
+	}
+	if err := os.WriteFile(path+".tmp", raw, 0o600); err == nil {
+		_ = os.Rename(path+".tmp", path)
+	} else {
+		log.Printf("availability cache persist: %v", err)
+	}
+}
+
 // modelAvailability 返回缓存的可用性；过期视为未知。
 func modelAvailability(accountID, model string) (availState, string) {
 	availability.Lock()
@@ -116,8 +176,9 @@ func markUnusable(accountID, model, reason string) {
 		return
 	}
 	availability.Lock()
-	defer availability.Unlock()
 	availability.byKey[availKey(accountID, model)] = availEntry{state: availUnusable, reason: reason, at: time.Now()}
+	availability.Unlock()
+	saveAvailability()
 }
 
 // markUsable 记录某账号下某模型可用。
@@ -126,8 +187,9 @@ func markUsable(accountID, model string) {
 		return
 	}
 	availability.Lock()
-	defer availability.Unlock()
 	availability.byKey[availKey(accountID, model)] = availEntry{state: availUsable, at: time.Now()}
+	availability.Unlock()
+	saveAvailability()
 }
 
 // noteTraffic 记录账号上一次真实请求时间（探测据此避让）。

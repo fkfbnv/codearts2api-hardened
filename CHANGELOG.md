@@ -2,6 +2,38 @@
 
 本文件记录本维护分支相对上游 [HITZY2002/codearts2api](https://github.com/HITZY2002/codearts2api) 的改动。
 
+## v1.0.6 — 2026-11-30
+
+### 面板数据落盘
+
+- 最近请求环形记录（100 条）追加写 `data/recent-requests.jsonl`，重启后恢复最近
+  100 条；文件超过 200 行时随下次启动压实。此前重启即清空，排障时看不到重启前
+  的请求。
+- 模型×账号可用性矩阵随写落盘 `data/availability-cache.json`（原子写），启动时
+  恢复；TTL 逻辑不变，过期条目读出来仍是 unknown，只是重启后不用从全 unknown
+  重新摸一遍。落盘目录跟随 `state_file`（与 `models-cache.json` 同目录），无新
+  配置键。
+
+### 部署文档
+
+- `deploy/Dockerfile.hotfix` 入库（此前只存在于云机）：在现有镜像上直接替换二进
+  制的热修流程，含 COPY 丢执行位必须 chmod 755 的坑。
+- `deploy/CLOUD-DEPLOY.md`：云端布局、热修四步、验证清单（2026-11-27 实际跑过
+  的那套），脱敏存档。
+
+## v1.0.5 — 2026-11-30
+
+### 修复
+
+- 模型名大小写引发的 `TM.000010051`：agent-center 给的是显示名
+  （DeepSeek-V4.1-Flash），上游 InferHub 注册 ID 以 builtin 为准。`betterModel`
+  去掉大小写择优只比参数完整度；新增 `registerFirst` 让 builtin 条目优先注册；
+  `FetchModels` 改为 builtin 在前；agent 模型 id 取 `ModelID`/`Params.ModelID`
+  优先。此前大小写串错会导致探活自伤、整池 502（2026-11-24 云端事故，当日热修，
+  本次补录）。
+- 签到白名单补全：`benignClaimMessage` 把「尚未到达权益刷新时间 / 领取次数已达
+  上限 / 不可重复领取 / 已领取」识别为正常业务提示，不再把签到状态整体标红。
+
 ## v1.0.4 — 2026-11-20
 
 ### 修复

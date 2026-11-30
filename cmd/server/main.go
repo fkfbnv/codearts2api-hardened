@@ -122,6 +122,8 @@ func main() {
 		// normalize 已把 nil 归一成 true，这里只需解引用。
 		SessionHeartbeat: cfg.SessionHeartbeat != nil && *cfg.SessionHeartbeat,
 		ConvStateFile:    cfg.StateFile + ".chats.json",
+		// 面板数据落盘目录，与 state.json / models-cache.json 同目录。
+		StateDir: filepath.Dir(cfg.StateFile),
 		WatchInfo: map[string]any{
 			"enabled":              cfg.Watch.Enabled,
 			"credits_auto_claim":   cfg.CreditsAutoClaim,

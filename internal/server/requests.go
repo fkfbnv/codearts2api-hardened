@@ -2,14 +2,17 @@ package server
 
 import (
 	"context"
+	"encoding/json"
+	"log"
 	"net/http"
+	"os"
 	"sync"
 	"time"
 
 	"codearts2api/internal/upstream"
 )
 
-// recentRequestsCap 面板「最近请求」保留条数。只存内存：重启清空，
+// recentRequestsCap 面板「最近请求」保留条数。重启后从 jsonl 恢复最近 cap 条，
 // 目的是排障时看最近发生了什么，不做审计。
 const recentRequestsCap = 100
 
@@ -29,19 +32,28 @@ type requestEntry struct {
 }
 
 // requestLog 环形记录。只保留最近 cap 条，新记录覆盖最旧的。
+// path 非空时每条追加一行 JSONL 并随重启恢复；文件超过 2×cap 行时压实。
 type requestLog struct {
 	mu    sync.Mutex
 	items []requestEntry
 	next  int
 	full  bool
 	cap   int
+	path  string
 }
 
-func newRequestLog(capacity int) *requestLog {
+func newRequestLog(capacity int, persistPath ...string) *requestLog {
 	if capacity <= 0 {
 		capacity = recentRequestsCap
 	}
-	return &requestLog{items: make([]requestEntry, capacity), cap: capacity}
+	l := &requestLog{items: make([]requestEntry, capacity), cap: capacity}
+	if len(persistPath) > 0 {
+		l.path = persistPath[0]
+	}
+	if l.path != "" {
+		l.load()
+	}
+	return l
 }
 
 func (l *requestLog) add(e requestEntry) {
@@ -51,7 +63,87 @@ func (l *requestLog) add(e requestEntry) {
 	if l.next == 0 {
 		l.full = true
 	}
+	path := l.path
 	l.mu.Unlock()
+	if path != "" {
+		l.appendFile(e)
+	}
+}
+
+// appendFile 追加一条 JSONL。写失败只记日志，不影响请求主流程。
+func (l *requestLog) appendFile(e requestEntry) {
+	raw, err := json.Marshal(e)
+	if err != nil {
+		return
+	}
+	f, err := os.OpenFile(l.path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
+	if err != nil {
+		log.Printf("recent log persist: %v", err)
+		return
+	}
+	if _, err := f.Write(append(raw, '\n')); err != nil {
+		log.Printf("recent log persist: %v", err)
+	}
+	_ = f.Close()
+}
+
+// load 从 JSONL 恢复最近 cap 条；文件行数超过 2×cap 时顺带压实，
+// 避免长期运行后日志文件无限增长。
+func (l *requestLog) load() {
+	raw, err := os.ReadFile(l.path)
+	if err != nil {
+		return // 没有历史文件是正常情况
+	}
+	lines := splitNonEmptyLines(raw)
+	start := 0
+	if len(lines) > l.cap {
+		start = len(lines) - l.cap
+	}
+	for _, ln := range lines[start:] {
+		var e requestEntry
+		if json.Unmarshal(ln, &e) != nil {
+			continue
+		}
+		l.items[l.next] = e
+		l.next = (l.next + 1) % l.cap
+		if l.next == 0 {
+			l.full = true
+		}
+	}
+	if len(lines) > 2*l.cap {
+		kept := lines[start:]
+		var buf []byte
+		for _, ln := range kept {
+			buf = append(buf, ln...)
+			buf = append(buf, '\n')
+		}
+		if err := os.WriteFile(l.path+".tmp", buf, 0o600); err == nil {
+			_ = os.Rename(l.path+".tmp", l.path)
+		}
+	}
+}
+
+func splitNonEmptyLines(b []byte) [][]byte {
+	var out [][]byte
+	for len(b) > 0 {
+		i := 0
+		for i < len(b) && b[i] != '\n' {
+			i++
+		}
+		ln := b[:i]
+		if len(ln) > 0 && ln[len(ln)-1] == '\r' {
+			ln = ln[:len(ln)-1]
+		}
+		if len(ln) > 0 {
+			out = append(out, ln)
+		}
+		if i < len(b) {
+			b = b[i+1:]
+		} else {
+			break
+		}
+	}
+	return out
 }
 
 // snapshot 按新→旧返回最近 limit 条。

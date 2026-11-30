@@ -14,6 +14,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
@@ -48,9 +49,11 @@ type Config struct {
 	// DefaultModel 未指定模型时的默认值。
 	DefaultModel  string
 	ConvStateFile string
-	WatchInfo     map[string]any
-	AuthDir       string
-	Listen        string
+	// StateDir 面板数据（最近请求 jsonl、可用性缓存）的落盘目录；空则只存内存。
+	StateDir  string
+	WatchInfo map[string]any
+	AuthDir   string
+	Listen    string
 	// OAuthClient 短超时客户端，用于 WebUI 登录换取 token（可注入测试端点）。
 	OAuthClient *upstream.Client
 	// LoginConfig WebUI 登录配置（client_id 以官方客户端为准）。
@@ -165,6 +168,14 @@ type pendingLogin struct {
 	Err      string
 }
 
+// stateFilePath StateDir 为空时返回空串（调用方按「不落盘」处理）。
+func stateFilePath(dir, name string) string {
+	if dir == "" {
+		return ""
+	}
+	return filepath.Join(dir, name)
+}
+
 // NewHandler 构建 handler。
 func NewHandler(cfg Config) *Handler {
 	if cfg.MaxRotate <= 0 {
@@ -206,7 +217,10 @@ func NewHandler(cfg Config) *Handler {
 		cfg: cfg, mux: http.NewServeMux(), oauth: newOAuthStore(),
 		chats: map[string]string{}, logins: map[string]*pendingLogin{},
 		convAcct: map[string]string{},
-		recent:   newRequestLog(recentRequestsCap),
+		recent:   newRequestLog(recentRequestsCap, stateFilePath(cfg.StateDir, "recent-requests.jsonl")),
+	}
+	if cfg.StateDir != "" {
+		setAvailabilityCachePath(stateFilePath(cfg.StateDir, "availability-cache.json"))
 	}
 	h.loadChats()
 	h.mux.HandleFunc("POST /v1/chat/completions", h.withAuth(h.chatCompletions))
