@@ -2,9 +2,9 @@
 package server
 
 import (
+	"context"
 	crand "crypto/rand"
 	"crypto/subtle"
-	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -14,11 +14,14 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"time"
 
 	"codearts2api/internal/auth"
+	"codearts2api/internal/cli"
 	"codearts2api/internal/pool"
 	"codearts2api/internal/upstream"
 )
@@ -36,24 +39,51 @@ type Config struct {
 	// 也可能嵌在 HTTP 200 SSE 内。默认每 10s 重试一次、最多 30 次（约 5 分钟）。
 	QueueRetryDelay  time.Duration
 	QueueMaxAttempts int
-	DefaultModel     string
-	ConvStateFile    string
-	WatchInfo        map[string]any
-	AuthDir          string
-	Listen           string
+	// MaxBodyBytes 单个 chat 请求体上限。0 表示用 DefaultMaxBodyBytes。
+	// 上游长会话 + 图片 base64 很容易顶破 8MB（1107 事故），32MB 是实测可用值；
+	// 但不同部署环境（前置 nginx / 网关）承受力不同，所以做成配置。
+	MaxBodyBytes int64
+	// SessionHeartbeat 直连路径启用并发会话心跳（busy/idle，见 upstream/session.go）。
+	// 上游每账号 3 路并发、只认心跳不认请求结束；测试/无上游环境关闭。
+	SessionHeartbeat bool
+	// DefaultModel 未指定模型时的默认值。
+	DefaultModel  string
+	ConvStateFile string
+	// StateDir 面板数据（最近请求 jsonl、可用性缓存）的落盘目录；空则只存内存。
+	StateDir  string
+	WatchInfo map[string]any
+	AuthDir   string
+	Listen    string
 	// OAuthClient 短超时客户端，用于 WebUI 登录换取 token（可注入测试端点）。
 	OAuthClient *upstream.Client
 	// LoginConfig WebUI 登录配置（client_id 以官方客户端为准）。
 	LoginConfig upstream.LoginConfig
 	// OAuthCallbackHost 可选：覆盖授权链接回调 host（如 https://oneapi.example.com/codearts）。
 	OAuthCallbackHost string
+
+	// CLI 官方客户端后端（codearts serve / opencode API）。
+	//
+	// 背景：官方对 snap-access 裸 chat 调用加了传输层加密，直调已用模型一律
+	// TM.000010051；CLI 内部走加密通道可用全部模型。因此命中 CLIModels 的模型
+	// 转给 CLI，其余仍走原直连路径。
+	CLI         *cli.Client
+	CLIProvider string            // 例如 huaweicloud-maas
+	CLIAgent    string            // 例如 build
+	CLIModels   map[string]string // 小写 OpenAI 模型 ID -> CLI modelID
+	// CLIEnabled 配置里是否开启 CLI 后端（区分「没开」与「开了但没起来」）。
+	CLIEnabled bool
+	// CLIEndpoint 配置里的 serve 地址（面板展示用）。
+	CLIEndpoint string
+	// CLIMultimodal serve 侧配置的多模态模型列表（面板展示用）。
+	CLIMultimodal []string
 }
 
 var dynamicModelsCache struct {
 	sync.RWMutex
-	ids      []upstream.ModelInfo
-	fetched  time.Time
-	lastFail time.Time
+	ids        []upstream.ModelInfo
+	fetched    time.Time
+	lastFail   time.Time
+	refreshing bool
 }
 
 // staticModel 静态兜底模型：动态发现失败时 /v1/models 仍能列出实测可用模型。
@@ -84,9 +114,25 @@ var staticModels = []staticModel{
 const (
 	dynamicModelsTTL        = time.Hour
 	modelsFetchFailCooldown = 5 * time.Minute
+
+	// authRetryBudget 凭据被拒后的「刷新 → 等待 → 重试」次数上限。
+	//
+	// 0301 decrypt token fail 集中在 token 到期前的刷新窗口：实测刷新成功后立刻
+	// 重试仍可能再被拒一次（APIG 侧新 token 生效有延迟），隔约 1s 就通。给 3 次
+	// 足够覆盖这个窗口，又不至于对着真正失效的凭据空转。
+	authRetryBudget = 3
+
+	// authRetryBackoff 每次刷新后重试前的等待。上游新 AK/SK+security_token 在
+	// APIG 侧不是瞬时生效的，立即重试会继续吃 0301。
+	authRetryBackoff = 1200 * time.Millisecond
+
+	// authRefreshFreshWindow 判定「别人刚刷过、不必再刷」的时间窗。
+	// refresh_token 用过即换，并发请求各自刷新会让先到手的 token 立刻作废。
+	authRefreshFreshWindow = 30 * time.Second
 )
 
-const maxBodyBytes = 8 << 20
+// DefaultMaxBodyBytes 请求体默认上限（1107 实测 8MB 会 413，32MB 够长会话+图）。
+const DefaultMaxBodyBytes int64 = 32 << 20
 
 // Handler 主路由。
 type Handler struct {
@@ -101,6 +147,15 @@ type Handler struct {
 
 	loginMu sync.Mutex
 	logins  map[string]*pendingLogin
+
+	// 面板数据：最近请求、请求体统计、CLI 健康缓存。
+	recent *requestLog
+	stats  requestStats
+
+	cliMu      sync.Mutex
+	cliHealthy bool
+	cliChecked time.Time
+	cliErr     string
 }
 
 // pendingLogin WebUI 登录中间状态。
@@ -111,6 +166,14 @@ type pendingLogin struct {
 	Port     int
 	Done     bool
 	Err      string
+}
+
+// stateFilePath StateDir 为空时返回空串（调用方按「不落盘」处理）。
+func stateFilePath(dir, name string) string {
+	if dir == "" {
+		return ""
+	}
+	return filepath.Join(dir, name)
 }
 
 // NewHandler 构建 handler。
@@ -138,6 +201,9 @@ func NewHandler(cfg Config) *Handler {
 	if cfg.DefaultModel == "" {
 		cfg.DefaultModel = "glm-5.2"
 	}
+	if cfg.MaxBodyBytes <= 0 {
+		cfg.MaxBodyBytes = DefaultMaxBodyBytes
+	}
 	if cfg.Upstream == nil {
 		cfg.Upstream = upstream.New(120 * time.Second)
 	}
@@ -151,18 +217,27 @@ func NewHandler(cfg Config) *Handler {
 		cfg: cfg, mux: http.NewServeMux(), oauth: newOAuthStore(),
 		chats: map[string]string{}, logins: map[string]*pendingLogin{},
 		convAcct: map[string]string{},
+		recent:   newRequestLog(recentRequestsCap, stateFilePath(cfg.StateDir, "recent-requests.jsonl")),
+	}
+	if cfg.StateDir != "" {
+		setAvailabilityCachePath(stateFilePath(cfg.StateDir, "availability-cache.json"))
 	}
 	h.loadChats()
 	h.mux.HandleFunc("POST /v1/chat/completions", h.withAuth(h.chatCompletions))
 	h.mux.HandleFunc("GET /v1/models", h.withAuth(h.models))
 	h.mux.HandleFunc("GET /status", h.withAuth(h.status))
 	h.mux.HandleFunc("GET /healthz", h.healthz)
+	h.mux.HandleFunc("GET /favicon.ico", func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusNoContent) // 避免面板控制台刷 404
+	})
 	// WorkBuddy 风格控制台（页面不鉴权，API 走 Bearer）
 	h.mux.HandleFunc("GET /{$}", h.servePanel)
 	h.mux.HandleFunc("GET /admin", h.servePanel)
 	h.mux.HandleFunc("GET /panel", h.servePanel)
 	h.mux.HandleFunc("GET /panel/", h.servePanel)
 	h.mux.HandleFunc("GET /admin/api/overview", h.withAuth(h.adminOverview))
+	h.mux.HandleFunc("GET /admin/api/recent", h.withAuth(h.adminRecent))
+	h.mux.HandleFunc("POST /admin/api/probe", h.withAuth(h.adminProbe))
 	h.mux.HandleFunc("POST /admin/api/credits", h.withAuth(h.adminCredits))
 	h.mux.HandleFunc("POST /admin/api/checkin", h.withAuth(h.adminCheckin))
 	h.mux.HandleFunc("POST /admin/api/keepalive", h.withAuth(h.adminKeepalive))
@@ -314,20 +389,26 @@ func (h *Handler) saveLoginResult(tok *upstream.TokenResponse, codeVerifier stri
 
 	// portal 回调只回传 code，不带身份；user_id 为空会让 auth.FileName() 退化成
 	// codearts-unknown.json，账号池按 UserID 建索引就会加载不到（或与既有账号重复）。
-	// 因此落盘前用 STS 凭证把身份补全，补全失败也要保证 user_id 有值。
-	if a.UserID == "" || a.UserName == "" {
+	// 因此落盘前把身份补全：先问 STS（caller-identity / current/user），打不通就
+	// 从 refresh_token 的 user_profile 解——后者是本地可算的，永远有兜底。
+	if a.UserID == "" || a.UserName == "" || a.DomainID == "" {
 		uid, uname, domain := lookupIdentity(a)
-		if uid == "" {
-			// 兜底：refresh_token 里的 sub 是唯一且稳定的，避免写出 unknown 文件
-			uid = identityFromRefreshToken(tok.RefreshToken)
-			log.Printf("webui login: identity lookup failed, fallback user_id=%q", uid)
-		}
-		if uid != "" {
-			a.UserID, a.UserName = uid, firstNonEmpty(uname, a.UserName)
-			if domain != "" {
-				a.DomainID = domain
+		if uid == "" || uname == "" || domain == "" {
+			// 兜底：身份就在 refresh_token 的 user_profile 里（JWT 的 payload）。
+			// 注意 JWT 没有 sub claim，旧 fallback 解 sub 永远得到空串。
+			id := auth.IdentityFromRefreshToken(tok.RefreshToken)
+			if !id.Empty() {
+				uid = firstNonEmpty(uid, id.UserID)
+				uname = firstNonEmpty(uname, id.UserName)
+				domain = firstNonEmpty(domain, id.DomainID)
+				log.Printf("webui login: identity from refresh_token user_id=%q name=%q", uid, uname)
+			} else {
+				log.Printf("webui login: identity lookup failed and refresh_token carries none")
 			}
 		}
+		a.UserID = firstNonEmpty(a.UserID, uid)
+		a.UserName = firstNonEmpty(a.UserName, uname)
+		a.DomainID = firstNonEmpty(a.DomainID, domain)
 	}
 	if err := auth.SaveNew(h.cfg.AuthDir, a); err != nil {
 		return err
@@ -363,24 +444,9 @@ func lookupIdentity(a *auth.Auth) (uid, name, domain string) {
 	return "", "", ""
 }
 
-// identityFromRefreshToken 从 JWT 形式的 refresh_token 里取 sub 作为兜底 user_id。
-func identityFromRefreshToken(tok string) string {
-	parts := strings.Split(tok, ".")
-	if len(parts) < 2 {
-		return ""
-	}
-	raw, err := base64.RawURLEncoding.DecodeString(parts[1])
-	if err != nil {
-		return ""
-	}
-	var claims struct {
-		Sub string `json:"sub"`
-	}
-	if json.Unmarshal(raw, &claims) != nil {
-		return ""
-	}
-	return claims.Sub
-}
+// identityFromRefreshToken 已删除：refresh_token 的 JWT 里没有 sub claim，
+// 取 sub 只会返回空串（本机 codearts-unknown.json 就是这条路的产物）。
+// 身份改从 payload 的 user_profile 解，见 auth.IdentityFromRefreshToken。
 
 func firstNonEmpty(vals ...string) string {
 	for _, v := range vals {
@@ -406,6 +472,28 @@ func (h *Handler) models(w http.ResponseWriter, r *http.Request) {
 // modelList 动态获取模型列表并包装成 OpenAI 格式。
 func (h *Handler) modelList() []map[string]any {
 	entries := modelEntries(h.fetchDynamicModels())
+	// CLI 后端能用的模型单独补进列表：它们不在直连可用目录里（直连对这些模型
+	// 只会回 TM.000010051），但对客户端必须可见。
+	if len(h.cfg.CLIModels) > 0 {
+		have := make(map[string]bool, len(entries))
+		for _, e := range entries {
+			if id, ok := e["id"].(string); ok {
+				have[strings.ToLower(id)] = true
+			}
+		}
+		extra := make([]string, 0, len(h.cfg.CLIModels))
+		for id := range h.cfg.CLIModels {
+			if !have[id] {
+				extra = append(extra, id)
+			}
+		}
+		sort.Strings(extra)
+		for _, id := range extra {
+			entries = append(entries, map[string]any{
+				"id": id, "object": "model", "owned_by": "codearts-cli",
+			})
+		}
+	}
 	// 过滤掉「已知不可用」的模型：这些条目在客户端点开就是 404 / benefit not
 	// found，列出来只会误导。必须作用在最终条目上——静态兜底表也会补位，
 	// 只在动态结果上过滤会让被下架的模型又从静态表冒出来。
@@ -449,6 +537,68 @@ func (h *Handler) probeUnknownAsync() {
 	}()
 }
 
+// isHeartbeatUnavailable 报告心跳端点在上游环境不存在（APIG.0101 路由未发布）。
+// 此时并发闸没启用，应降级为无心跳直连而不是换号。
+func isHeartbeatUnavailable(err error) bool {
+	low := strings.ToLower(err.Error())
+	return strings.Contains(low, "apig.0101") || strings.Contains(low, "does not exist or has not been published")
+}
+
+// heartbeatUnavailableLogGate 压掉「心跳不可用」告警的重复输出。
+//
+// 这条降级原来每个请求打一条（1112 实测几秒一条，一天几百行），把真正有用的
+// 上游错误全淹了。降级本身是安全的（无心跳直连仍然出字），所以按账号限流：
+// 每个账号每 24h 最多一条，并带累计次数，便于判断是偶发还是持续。
+var heartbeatUnavailableLogGate = struct {
+	sync.Mutex
+	last    map[string]time.Time
+	suppres map[string]int
+}{last: map[string]time.Time{}, suppres: map[string]int{}}
+
+// noteHeartbeatUnavailable 记录一次降级，必要时打一条日志。
+func noteHeartbeatUnavailable(account string, err error) {
+	const window = 24 * time.Hour
+
+	heartbeatUnavailableLogGate.Lock()
+	if heartbeatUnavailableLogGate.last == nil {
+		heartbeatUnavailableLogGate.last = map[string]time.Time{}
+		heartbeatUnavailableLogGate.suppres = map[string]int{}
+	}
+	now := time.Now()
+	last, seen := heartbeatUnavailableLogGate.last[account]
+	if seen && now.Sub(last) < window {
+		heartbeatUnavailableLogGate.suppres[account]++
+		heartbeatUnavailableLogGate.Unlock()
+		return
+	}
+	skipped := heartbeatUnavailableLogGate.suppres[account]
+	heartbeatUnavailableLogGate.suppres[account] = 0
+	heartbeatUnavailableLogGate.last[account] = now
+	heartbeatUnavailableLogGate.Unlock()
+
+	if skipped > 0 {
+		log.Printf("chat-session heartbeat unavailable (proceeding without) account=%s: %v (suppressed %d similar in last %s)",
+			account, err, skipped, window)
+		return
+	}
+	log.Printf("chat-session heartbeat unavailable (proceeding without) account=%s: %v", account, err)
+}
+
+// hasFreshCandidate 报告是否还有没试过、健康、且未被判定「该模型不可用」的
+// 账号（上游 #11：模型级错误先换号，全部候选判死才 404）。
+func (h *Handler) hasFreshCandidate(model string, tried map[string]bool) bool {
+	for _, acct := range h.cfg.Pool.Accounts() {
+		if acct == nil || tried[acct.Name] || !h.cfg.Pool.Healthy(acct.Name) {
+			continue
+		}
+		if st, _ := modelAvailability(acct.UID, model); st == availUnusable {
+			continue
+		}
+		return true
+	}
+	return false
+}
+
 // modelKnownUnusable 报告该模型是否在**所有**健康账号上都被判定为不可用。
 // 只要有一个账号没结论或可用，就返回 false（列表保留该模型）。
 func (h *Handler) modelKnownUnusable(model string) bool {
@@ -469,6 +619,22 @@ func (h *Handler) modelKnownUnusable(model string) bool {
 	return anyKnown && allUnusable
 }
 
+// isJunkModelID 过滤上游模型发现里的脏条目：'speed'（智速模式入口，不可直接调用）
+// 与非 ASCII 的 ID——1107 实测发现过 GBK 误解码产生的乱码条目（「智速模式」的
+// UTF-8 字节被当 GBK 解出的汉字串），这些是合法 UTF-8 但纯属上游展示别名，
+// 混进 /v1/models 会污染客户端选择器。现有真实模型 ID 全部为 ASCII。
+func isJunkModelID(id string) bool {
+	if strings.EqualFold(id, "speed") {
+		return true
+	}
+	for _, r := range id {
+		if r > 0x7F {
+			return true
+		}
+	}
+	return false
+}
+
 // modelEntries 把账号模型目录 + 静态兜底包装成 OpenAI /v1/models 条目。
 //
 // 上游模型 ID 区分大小写：既列精确 ID（GLM-5.2），也补一条小写别名（glm-5.2，
@@ -478,7 +644,7 @@ func modelEntries(infos []upstream.ModelInfo) []map[string]any {
 	out := make([]map[string]any, 0, len(infos)+len(staticModels))
 	seen := map[string]bool{}
 	add := func(id string, ctx, maxOut int64, benefit bool) {
-		if id == "" || seen[id] {
+		if id == "" || seen[id] || isJunkModelID(id) {
 			return
 		}
 		seen[id] = true
@@ -516,24 +682,67 @@ func modelEntries(infos []upstream.ModelInfo) []map[string]any {
 	return out
 }
 
-// fetchDynamicModels 刷新各账号模型目录并返回合并后的展示列表，缓存 1h。
+// fetchDynamicModels 返回模型展示列表，缓存 1h。
 //
-// 目录按账号存放（限时福利按账号授予，账号之间不能互相污染），因此这里逐个健康
-// 账号发现并写入其目录；发现失败的账号沿用旧目录或冷启动种子。
+// 策略（2026-11-11）：有缓存就立即返回，过期后由**后台单飞**刷新，不阻塞调用方。
+// 三路发现要串行打 4-5 个上游接口，同步等完会让 /v1/models 和首个聊天请求一起
+// 卡住（第三方实现同样结论：模型目录刷新不能阻塞聊天首字）。冷启动没有内存缓存，
+// 但 main 会先从 models-cache.json 恢复目录，所以正常情况不会走到同步发现。
+//
+// 目录按账号存放（限时福利按账号授予，账号之间不能互相污染）。
 func (h *Handler) fetchDynamicModels() []upstream.ModelInfo {
 	dynamicModelsCache.RLock()
-	if len(dynamicModelsCache.ids) > 0 && time.Since(dynamicModelsCache.fetched) < dynamicModelsTTL {
-		out := dynamicModelsCache.ids
-		dynamicModelsCache.RUnlock()
-		return out
-	}
-	// 失败负缓存：冷却期内不再请求上游。
-	if !dynamicModelsCache.lastFail.IsZero() && time.Since(dynamicModelsCache.lastFail) < modelsFetchFailCooldown {
-		dynamicModelsCache.RUnlock()
-		return nil
-	}
+	ids := dynamicModelsCache.ids
+	fetched := dynamicModelsCache.fetched
+	lastFail := dynamicModelsCache.lastFail
+	refreshing := dynamicModelsCache.refreshing
 	dynamicModelsCache.RUnlock()
 
+	if len(ids) > 0 && time.Since(fetched) < dynamicModelsTTL {
+		return ids
+	}
+	// 失败负缓存：冷却期内不再请求上游。
+	if !lastFail.IsZero() && time.Since(lastFail) < modelsFetchFailCooldown {
+		return ids
+	}
+	// 已有刷新在跑：先返回旧目录，等它写完。
+	if refreshing {
+		return ids
+	}
+
+	dynamicModelsCache.Lock()
+	if dynamicModelsCache.refreshing {
+		dynamicModelsCache.Unlock()
+		return ids
+	}
+	dynamicModelsCache.refreshing = true
+	dynamicModelsCache.Unlock()
+
+	if len(ids) > 0 {
+		// 有旧目录可展示：后台刷新，调用方立即拿到旧值。
+		go func() {
+			defer h.finishModelRefresh()
+			h.refreshDynamicModels()
+		}()
+		return ids
+	}
+	// 冷启动且无缓存：同步拉一次（否则客户端看不到任何模型）。
+	h.refreshDynamicModels()
+	h.finishModelRefresh()
+	dynamicModelsCache.RLock()
+	defer dynamicModelsCache.RUnlock()
+	return dynamicModelsCache.ids
+}
+
+// finishModelRefresh 清掉「正在刷新」标记。
+func (h *Handler) finishModelRefresh() {
+	dynamicModelsCache.Lock()
+	dynamicModelsCache.refreshing = false
+	dynamicModelsCache.Unlock()
+}
+
+// refreshDynamicModels 真正执行发现并更新缓存（调用方负责 refreshing 标记）。
+func (h *Handler) refreshDynamicModels() []upstream.ModelInfo {
 	var sets [][]upstream.ModelInfo
 	for _, acct := range h.cfg.Pool.Accounts() {
 		if acct.Auth == nil || !h.cfg.Pool.Healthy(acct.Name) {
@@ -656,22 +865,41 @@ func catalogHas(models []upstream.ModelInfo, wantLower string) bool {
 // ---------------------------------------------------------------------------
 
 func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
-	body, err := io.ReadAll(io.LimitReader(r.Body, maxBodyBytes+1))
+	ri := &requestInfo{start: time.Now()}
+	sw := &statusWriter{ResponseWriter: w}
+	w = sw
+	r = r.WithContext(withRequestInfo(r.Context(), ri))
+	defer func() { h.recent.add(ri.entry(sw.code())) }()
+
+	body, err := io.ReadAll(io.LimitReader(r.Body, h.cfg.MaxBodyBytes+1))
+	size := int64(len(body))
+	if r.ContentLength > size {
+		size = r.ContentLength // 413 时读取会被截断，长度以声明为准
+	}
+	h.noteBodySize(size)
+	ri.body = int(size)
 	if err != nil {
+		ri.note("invalid_request", "read body: "+err.Error())
 		writeOpenAIError(w, http.StatusBadRequest, "invalid_request", "read body: "+err.Error())
 		return
 	}
-	if len(body) > maxBodyBytes {
-		writeOpenAIError(w, http.StatusRequestEntityTooLarge, "request_too_large", "request body exceeds 8MB limit")
+	if int64(len(body)) > h.cfg.MaxBodyBytes {
+		msg := fmt.Sprintf("request body exceeds %dMB limit", h.cfg.MaxBodyBytes>>20)
+		h.note413(false)
+		ri.note("request_too_large", msg)
+		writeOpenAIError(w, http.StatusRequestEntityTooLarge, "request_too_large", msg)
 		return
 	}
 	req, err := parseChatRequest(body)
 	if err != nil {
+		ri.note("invalid_request", err.Error())
 		writeOpenAIError(w, http.StatusBadRequest, "invalid_request", err.Error())
 		return
 	}
+	ri.stream = req.Stream
 	tools, err := nativeTools(req.Tools, req.ToolChoice)
 	if err != nil {
+		ri.note("invalid_request", err.Error())
 		writeOpenAIError(w, http.StatusBadRequest, "invalid_request", err.Error())
 		return
 	}
@@ -682,6 +910,13 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	if affinity == "" {
 		affinity = r.Header.Get("X-Session-Id")
 	}
+	// 命中 CLI 后端的模型走 codearts serve；其余保持原直连路径。
+	if cliModel, ok := h.cliModelFor(req.Model); ok {
+		ri.source = "cli"
+		ri.model = req.Model
+		h.chatViaCLI(w, r, req, cliModel, affinity)
+		return
+	}
 	req.ConversationID = conversationIDFor(req, affinity)
 
 	toolsOn := toolsActive(req)
@@ -689,6 +924,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	if req.Model != "" && req.Model != "auto" {
 		model = req.Model
 	}
+	ri.model = model
 
 	// OpenAI 线格式本身不携带会话 ID；conversationIDFor 用首条 user 消息
 	// 为整条 Agent 工具链固定 CodeArts 内置 chat_id 与账号亲和。V2 接口
@@ -705,12 +941,23 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	// 已经确认「所有健康账号都用不了这个模型」时直接快速失败：不必再打上游、
 	// 也不必把账号轮转一遍（轮转只会拿到同样的 not registered / benefit not found）。
 	if h.modelKnownUnusable(model) {
+		ri.note("model_not_available", "model "+model+" is not available on any configured account")
 		writeOpenAIError(w, http.StatusNotFound, "model_not_available",
 			"model "+model+" is not available on any configured account")
 		return
 	}
 
 	tried := map[string]bool{}
+	// 上游 #11：已判定「该账号无权调用该模型」的账号直接跳过，不浪费一次
+	// 上游往返去复现同样错误。
+	for _, acct := range h.cfg.Pool.Accounts() {
+		if st, reason := modelAvailability(acct.UID, model); st == availUnusable && reason == modelAccessDeniedReason {
+			tried[acct.Name] = true
+		}
+	}
+	if tried[stickyAcct] {
+		stickyAcct = ""
+	}
 	var lastErr error
 	for i := 0; i < h.cfg.MaxRotate; i++ {
 		var acct *pool.Account
@@ -731,6 +978,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			break
 		}
 		tried[acct.Name] = true
+		ri.account = acct.Name
 
 		// 阻塞等待并发槽位（上游单账号并发会话释放慢，串行最稳）。
 		// 超时 180s 排队（5 个请求 × ~30s 上限），避免高并发立即失败跳号。
@@ -768,6 +1016,27 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			SecretAccessKey: secretAccessKey,
 			SecurityToken:   token,
 		}
+		// 并发会话心跳（session.go）：先 busy 登记槽位，对话请求带同一个
+		// User-Session-Id，结束时 idle 注销。抢不到会话 = 该账号并发真满，
+		// 属请求级拥塞：换号，不冷却（规则 5）。
+		var sess *upstream.ChatSession
+		if h.cfg.SessionHeartbeat {
+			s, sessErr := acct.Client.BeginChatSession(r.Context(), cred)
+			if sessErr != nil {
+				if isHeartbeatUnavailable(sessErr) {
+					// 心跳接口在该上游环境回 APIG.0101（路由未发布）：这套并发闸
+					// 没启用，静默降级为无心跳直连。日志按账号限流，见
+					// noteHeartbeatUnavailable——原来每个请求一条，一天几百行。
+					noteHeartbeatUnavailable(acct.Name, sessErr)
+				} else {
+					h.cfg.Pool.ReleaseLock(acct.Name)
+					log.Printf("chat-session busy rejected account=%s model=%s: %v", acct.Name, model, sessErr)
+					lastErr = sessErr
+					continue
+				}
+			}
+			sess = s
+		}
 		chatOpts := upstream.ChatOptions{
 			ReasoningEffort: req.ReasoningEffort,
 			MaxTokens:       req.MaxTokens,
@@ -776,12 +1045,16 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			Tools:           tools,
 			ToolChoice:      nativeToolChoice(req.ToolChoice),
 		}
+		if sess != nil {
+			chatOpts.UserSessionID = sess.ID()
+		}
 		// 上游并发会话/TPM 排队是瞬时的。对齐 CodeArts Agent IDE
 		// 参考实现：默认每 10s 重试同一账号，最多 180 次（30min）。
 		// 等待期间释放并发锁，让排队的请求也能尝试（避免死锁式串行等待）。
 		var rc io.ReadCloser
 		var serr error
 		authRetried := false
+		authAttempts := 0
 		// 限时福利路由按「本次实际使用的账号」判定：账号池里套餐可能不同。
 		benefit := upstream.IsBenefitModel(acct.UID, model)
 		noteTraffic(acct.UID) // 有真实流量：本轮探测整体避让
@@ -790,22 +1063,46 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			if serr == nil {
 				break
 			}
-			var ae *upstream.ApiError
-			if errors.As(serr, &ae) && (ae.Status == 401 || ae.Code == 401) && !authRetried && acct.Auth.Refresh() != "" {
-				if rerr := h.cfg.Pool.RefreshToken(acct.Name); rerr == nil {
+			// 凭据/签名被拒（401、APIG.0301 decrypt token fail、APIG.0602）：
+			// 立即强制刷新 token 再重试，而不是把账号扔进冷却。
+			//
+			// 判据从「HTTP 401」放宽到完整的 auth 分类：上游可能把 0301 包成
+			// 其它状态码（200 内嵌 / 502），只认状态码会漏掉这些形态。刷新走
+			// RefreshTokenIfStale 单飞——refresh_token 用过即换，并发请求各自
+			// 刷新会让先到手的 token 立刻作废，那正是"刷新成功却仍被拒"的来源。
+			if !authRetried && acct.Auth.Refresh() != "" && isAuthError(serr) {
+				refreshed, rerr := h.cfg.Pool.RefreshTokenIfStale(acct.Name, authRefreshFreshWindow)
+				if rerr == nil {
 					token, accessKeyID, secretAccessKey = acct.Auth.Credentials()
 					cred = upstream.SignCredential{
 						AccessKeyID:     accessKeyID,
 						SecretAccessKey: secretAccessKey,
 						SecurityToken:   token,
 					}
-					authRetried = true
-					log.Printf("upstream 401 account=%s: token refreshed, retrying request once", acct.Name)
+					authAttempts++
+					if authAttempts >= authRetryBudget {
+						authRetried = true
+					}
+					// 等一个极短窗口再重试：新 token 在 APIG 侧生效不是瞬时的
+					// （实测刷新后立刻重试仍可能 0301，隔 ~1s 即通）。
+					select {
+					case <-time.After(authRetryBackoff):
+					case <-r.Context().Done():
+						writeOpenAIError(w, http.StatusServiceUnavailable, "client_cancelled", "client disconnected")
+						return
+					}
+					if refreshed {
+						log.Printf("upstream auth error account=%s: token refreshed (attempt %d/%d), retrying",
+							acct.Name, authAttempts, authRetryBudget)
+					} else {
+						log.Printf("upstream auth error account=%s: credentials already refreshed by a concurrent request, retrying (attempt %d/%d)",
+							acct.Name, authAttempts, authRetryBudget)
+					}
 					continue
-				} else {
-					log.Printf("upstream 401 account=%s: refresh before retry failed: %v", acct.Name, rerr)
 				}
+				log.Printf("upstream auth error account=%s: refresh before retry failed: %v", acct.Name, rerr)
 			}
+			var ae *upstream.ApiError
 			if errors.As(serr, &ae) && isQueueLimitError(ae) {
 				log.Printf("upstream queue limit retry=%d/%d account=%s, waiting %s", retry+1, h.cfg.QueueMaxAttempts, acct.Name, h.cfg.QueueRetryDelay)
 				// 释放锁让其他请求有机会，等待后重新获取
@@ -826,19 +1123,75 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		}
 		if serr != nil {
 			h.cfg.Pool.ReleaseLock(acct.Name) // 释放槽位再换号
+			sess.Stop()                       // 心跳会话一并注销
+			var bodyLimit *upstream.BodyLimitError
+			if errors.As(serr, &bodyLimit) {
+				// 本地预检：请求体超过上游 chat-completions 的 10MiB 硬上限。
+				// 上游对这类请求回 400 InferHub.001001005（「参数非法」），换账号/
+				// 换模型结果相同，所以不轮换、不冷却，直接给客户端一个说得清的 413。
+				h.note413(true)
+				ri.note("request_too_large", bodyLimit.Error())
+				writeOpenAIError(w, http.StatusRequestEntityTooLarge, "request_too_large", bodyLimit.Error())
+				return
+			}
 			if isParamInvalidError(serr) {
 				// Client request-param problem: rotating accounts yields the same 400,
-				// and cooling accounts takes down the whole pool for minutes.
+				// and cooling accounts takes down the pool for minutes.
+				ri.note("invalid_request", "upstream rejected request params: "+truncateMsg(serr.Error(), 200))
 				writeOpenAIError(w, http.StatusBadRequest, "invalid_request",
 					"upstream rejected request params: "+truncateMsg(serr.Error(), 200))
 				return
 			}
-			lastErr = serr
-			if h.handleUpstreamError(acct, model, serr) {
-				// 模型级错误：换账号也是同样结果，直接给客户端明确答复。
-				writeOpenAIError(w, http.StatusNotFound, "model_not_available",
-					"model "+model+" is not available: "+truncateMsg(serr.Error(), 200))
+			if isContentModerationError(serr) {
+				// 上游内容审查拒绝：换账号、换措辞都未必过，但它是针对本次内容的
+				// 结论，不是账号故障。直接回 400 让客户端看到真实原因，别再让整池
+				// 陪跑 10 分钟冷却（1109 实测 81011.403 被当 5xx）。
+				h.handleUpstreamError(ri, acct, model, serr) // 只记日志，不动账号
+				writeOpenAIError(w, http.StatusBadRequest, "content_filter",
+					"upstream content moderation rejected this request: "+truncateMsg(serr.Error(), 200))
 				return
+			}
+			if isWAFBlockedError(serr) {
+				// CloudWAF 拦截：平台风控终点，换账号重放同样被拦。不轮转、
+				// 不冷却，直接把真实原因回给客户端（上游 #21）。
+				h.handleUpstreamError(ri, acct, model, serr) // 只记日志，不动账号
+				writeOpenAIError(w, http.StatusBadGateway, "upstream_waf_blocked",
+					"upstream WAF blocked this request: "+truncateMsg(serr.Error(), 200))
+				return
+			}
+			if isGatewayTransientError(serr) {
+				// 网关瞬时故障（APIG.0101）：不罚账号、不记模型不可用；
+				// 多账号时换号再试，单账号直接回 502 让客户端稍后重试。
+				h.handleUpstreamError(ri, acct, model, serr) // 只记日志，不动账号
+				if !h.hasFreshCandidate(model, tried) {
+					w.Header().Set("Retry-After", "20")
+					writeOpenAIError(w, http.StatusBadGateway, "upstream_gateway_transient",
+						"upstream gateway transient error: "+truncateMsg(serr.Error(), 200))
+					return
+				}
+				continue
+			}
+			if isGatewayTimeoutError(serr) {
+				// 网关后端超时（APIG.0203）：账号健康，只是这次请求上游 60s 没
+				// 出首字节。不冷却账号；多账号时换号再试，单账号直接给 504。
+				h.handleUpstreamError(ri, acct, model, serr) // 只记日志，不动账号
+				if !h.hasFreshCandidate(model, tried) {
+					w.Header().Set("Retry-After", "20")
+					writeOpenAIError(w, http.StatusGatewayTimeout, "upstream_timeout",
+						"upstream gateway backend timeout: "+truncateMsg(serr.Error(), 200))
+					return
+				}
+				continue
+			}
+			lastErr = serr
+			if h.handleUpstreamError(ri, acct, model, serr) {
+				// 模型级错误：还有没试过的健康账号就先换号（多账号时 B 可能
+				// 有权限），全判死才给客户端明确答复。
+				if !h.hasFreshCandidate(model, tried) {
+					writeOpenAIError(w, http.StatusNotFound, "model_not_available",
+						"model "+model+" is not available: "+truncateMsg(serr.Error(), 200))
+					return
+				}
 			}
 			continue
 		}
@@ -871,9 +1224,66 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			}, usage)
 			rc.Close()
 			h.cfg.Pool.ReleaseLock(acct.Name) // 释放锁
+			sess.Stop()                       // 心跳会话注销（idle 在最后一次 busy 之后）
 			if werr != nil {
 				log.Printf("chat stream account=%s error: %v", acct.Name, werr)
-				if !isParamInvalidError(werr) {
+				// 首帧就是错误：HTTP 头尚未写出，可以回真正的状态码 + JSON。
+				// 这条路径覆盖「上游 200 但正文第一帧就带 error_code」——以前只能
+				// 发 200 + SSE error 事件，客户端把模型不存在/参数非法当成流中断。
+				var pre *upstream.PreStreamError
+				if errors.As(werr, &pre) {
+					kind, reason := classifyUpstreamError(pre.Err)
+					h.handleUpstreamError(ri, acct, model, pre.Err)
+					if (kind == errKindModelUnavailable || kind == errKindGatewayTransient) && h.hasFreshCandidate(model, tried) {
+						// 响应头尚未写出，还有没试过的健康账号就直接换号重试
+						//（多账号时 B 可能有权限）。
+						continue
+					}
+					switch kind {
+					case errKindModelUnavailable:
+						writeOpenAIError(w, http.StatusNotFound, "model_not_available",
+							"model "+model+" is not available: "+truncateMsg(pre.Err.Error(), 200))
+					case errKindParamInvalid:
+						writeOpenAIError(w, http.StatusBadRequest, "invalid_request",
+							"upstream rejected request params: "+truncateMsg(pre.Err.Error(), 200))
+					case errKindContentModeration:
+						writeOpenAIError(w, http.StatusBadRequest, "content_filter",
+							"upstream content moderation rejected this request: "+truncateMsg(pre.Err.Error(), 200))
+					case errKindAuthExpired:
+						writeOpenAIError(w, http.StatusUnauthorized, "relogin_required", reason)
+					case errKindAuth:
+						writeOpenAIError(w, http.StatusBadGateway, "upstream_auth_error",
+							"upstream rejected credentials: "+truncateMsg(pre.Err.Error(), 200))
+					case errKindRateLimit, errKindConcurrentLimit:
+						writeOpenAIError(w, http.StatusTooManyRequests, "rate_limit",
+							"upstream busy: "+truncateMsg(pre.Err.Error(), 200))
+					case errKindWAFBlocked:
+						writeOpenAIError(w, http.StatusBadGateway, "upstream_waf_blocked",
+							"upstream WAF blocked this request: "+truncateMsg(pre.Err.Error(), 200))
+					case errKindGatewayTransient:
+						w.Header().Set("Retry-After", "20")
+						writeOpenAIError(w, http.StatusBadGateway, "upstream_gateway_transient",
+							"upstream gateway transient error: "+truncateMsg(pre.Err.Error(), 200))
+					case errKindGatewayTimeout:
+						w.Header().Set("Retry-After", "20")
+						writeOpenAIError(w, http.StatusGatewayTimeout, "upstream_timeout",
+							"upstream gateway backend timeout: "+truncateMsg(pre.Err.Error(), 200))
+					default:
+						writeOpenAIError(w, http.StatusBadGateway, "upstream_error",
+							truncateMsg(pre.Err.Error(), 300))
+					}
+					return
+				}
+				// 流式响应头已经发出去了，没法再改状态码；但必须把「这个模型对这个
+				// 账号不可用」记进可用性缓存，否则错误会累计到阈值把账号冷却——
+				// 上游把模型级错误塞进 200 的 SSE 正文（如 APIG.0101）时正是这条路。
+				if reason := upstreamUnavailableReason(werr); reason != "" {
+					markUnusable(acct.UID, model, reason)
+					log.Printf("model unusable account=%s model=%s: %s", acct.Name, model, reason)
+				} else if kind, _ := classifyUpstreamError(werr); kind != errKindParamInvalid &&
+					kind != errKindContentModeration && kind != errKindConcurrentLimit &&
+					kind != errKindGatewayTimeout && kind != errKindGatewayTransient &&
+					kind != errKindWAFBlocked {
 					h.cfg.Pool.NoteError(acct.Name, h.cfg.ErrThreshold, h.cfg.ErrCooldown)
 				}
 			} else {
@@ -885,14 +1295,68 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		comp, aerr := upstream.AggregateRaw(rc)
 		rc.Close()
 		h.cfg.Pool.ReleaseLock(acct.Name) // 释放锁
+		sess.Stop()                       // 心跳会话注销
 		if aerr != nil {
 			if isParamInvalidError(aerr) {
 				writeOpenAIError(w, http.StatusBadRequest, "invalid_request",
 					"upstream rejected request params: "+truncateMsg(aerr.Error(), 200))
 				return
 			}
+			if isContentModerationError(aerr) {
+				// 与直接上游错误路径保持一致：内容审查是「本次内容被拒」，不是账号
+				// 故障。以前这里只认参数错误，81011 被塞进 lastErr，轮转结束后变成
+				// 503 no_healthy_account，还把整池陪跑冷却。
+				h.handleUpstreamError(ri, acct, model, aerr) // 只记日志，不动账号
+				writeOpenAIError(w, http.StatusBadRequest, "content_filter",
+					"upstream content moderation rejected this request: "+truncateMsg(aerr.Error(), 200))
+				return
+			}
+			if isWAFBlockedError(aerr) {
+				// CloudWAF 拦截：平台风控终点，换账号重放同样被拦。不轮转、
+				// 不冷却，直接把真实原因回给客户端（上游 #21）。
+				h.handleUpstreamError(ri, acct, model, aerr) // 只记日志，不动账号
+				writeOpenAIError(w, http.StatusBadGateway, "upstream_waf_blocked",
+					"upstream WAF blocked this request: "+truncateMsg(aerr.Error(), 200))
+				return
+			}
+			if isGatewayTransientError(aerr) {
+				// 网关瞬时故障（APIG.0101）：不罚账号、不记模型不可用；
+				// 多账号时换号再试，单账号直接回 502 让客户端稍后重试。
+				h.handleUpstreamError(ri, acct, model, aerr) // 只记日志，不动账号
+				if !h.hasFreshCandidate(model, tried) {
+					w.Header().Set("Retry-After", "20")
+					writeOpenAIError(w, http.StatusBadGateway, "upstream_gateway_transient",
+						"upstream gateway transient error: "+truncateMsg(aerr.Error(), 200))
+					return
+				}
+				continue
+			}
+			if isGatewayTimeoutError(aerr) {
+				// 网关后端超时（APIG.0203）：见流式路径同名分支——不冷却账号，
+				// 没有其它健康账号时直接回 504 让客户端稍后重试。
+				h.handleUpstreamError(ri, acct, model, aerr) // 只记日志，不动账号
+				if !h.hasFreshCandidate(model, tried) {
+					w.Header().Set("Retry-After", "20")
+					writeOpenAIError(w, http.StatusGatewayTimeout, "upstream_timeout",
+						"upstream gateway backend timeout: "+truncateMsg(aerr.Error(), 200))
+					return
+				}
+				continue
+			}
 			lastErr = aerr
-			h.cfg.Pool.Cooldown(acct.Name, pool.CoolErr, h.cfg.ErrCooldown, aerr.Error())
+			// 这里以前是「任何聚合错误一律冷却账号」。上游会把模型级错误（未注册 /
+			// 未开通 / 福利过期 / APIG.0101 路由不存在）塞在 200 的 SSE 正文里，
+			// 于是点一个坏模型就把单账号池冷 10 分钟（1109 glm-5.3-flash 实测）。
+			// 统一走 handleUpstreamError 分类，和流式路径保持同一套判据。
+			if h.handleUpstreamError(ri, acct, model, aerr) {
+				// 模型级错误：还有没试过的健康账号就先换号（多账号时 B 可能
+				// 有权限），全判死才给客户端明确答复。
+				if !h.hasFreshCandidate(model, tried) {
+					writeOpenAIError(w, http.StatusNotFound, "model_not_available",
+						"model "+model+" is not available: "+truncateMsg(aerr.Error(), 200))
+					return
+				}
+			}
 			continue
 		}
 
@@ -909,6 +1373,18 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 				finish = "tool_calls"
 			}
 		}
+		if toolsOn && len(calls) > 0 {
+			kept, dropped := filterKnownCalls(calls, req.Tools)
+			if len(dropped) > 0 {
+				log.Printf("dropped unknown tool names model=%s: %v", model, dropped)
+			}
+			if len(kept) > 0 {
+				calls = kept
+				finish = "tool_calls"
+			} else {
+				calls, finish = nil, "stop"
+			}
+		}
 		if len(calls) > 0 {
 			finish = "tool_calls"
 		}
@@ -922,11 +1398,20 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	if lastErr != nil {
 		msg += ": " + lastErr.Error()
 	}
+	ri.note("no_healthy_account", msg)
 	writeOpenAIError(w, http.StatusServiceUnavailable, "no_healthy_account", msg)
 }
 
 // buildUpstreamMessages 把 OpenAI 消息原生映射为 CodeArts V2 chat-completions。
 // Chat-Id/Session-Id 只做亲和与缓存；多轮语义仍由完整 messages 承载。
+// wireContent 在消息带图片时改用原始分片，纯文本维持原来的字符串。
+func wireContent(m openAIMessage) any {
+	if m.Content != nil {
+		return m.Content
+	}
+	return m.Text
+}
+
 func buildUpstreamMessages(req *chatRequest, toolsOn bool) []upstream.ChatMessage {
 	_ = toolsOn // 保留参数以稳定内部调用面；工具 schema 由 ChatOptions 原生传递。
 	keepCalls, keepResults := pairedToolMessages(req.Messages)
@@ -934,10 +1419,10 @@ func buildUpstreamMessages(req *chatRequest, toolsOn bool) []upstream.ChatMessag
 	for i, m := range req.Messages {
 		switch m.Role {
 		case "system", "user":
-			out = append(out, upstream.ChatMessage{Role: m.Role, Content: m.Text})
+			out = append(out, upstream.ChatMessage{Role: m.Role, Content: wireContent(m)})
 		case "assistant":
 			reasoning := m.ReasoningContent
-			wire := upstream.ChatMessage{Role: "assistant", Content: m.Text, ReasoningContent: &reasoning}
+			wire := upstream.ChatMessage{Role: "assistant", Content: wireContent(m), ReasoningContent: &reasoning}
 			if keepCalls[i] {
 				for _, c := range m.ToolCalls {
 					wire.ToolCalls = append(wire.ToolCalls, upstream.ChatToolCall{
@@ -945,7 +1430,7 @@ func buildUpstreamMessages(req *chatRequest, toolsOn bool) []upstream.ChatMessag
 						Function: upstream.ChatToolFunction{Name: c.Name, Arguments: c.Arguments},
 					})
 				}
-				if m.Text == "" {
+				if m.Text == "" && m.Content == nil {
 					wire.Content = nil
 				}
 			}
@@ -1100,60 +1585,142 @@ func buildCompletion(model, reasoning, content string, calls []openAIToolCall, f
 // handleUpstreamError 记录错误并决定是否处罚账号。
 // 返回 true 表示这是「模型对这个账号不可用」的模型级错误：调用方应立即结束
 // 轮转并向客户端返回明确错误（换账号也是同样的结果）。
-func (h *Handler) handleUpstreamError(acct *pool.Account, model string, err error) bool {
-	if isParamInvalidError(err) {
+//
+// 分类见 availability.go 的 classifyUpstreamError；每个类别对账号状态的影响
+// 都在下面的 switch 里显式写明，不再靠猜 HTTP 状态码。
+func (h *Handler) handleUpstreamError(ri *requestInfo, acct *pool.Account, model string, err error) bool {
+	kind, reason := classifyUpstreamError(err)
+	ri.noteKind(kind.String(), reason)
+	switch kind {
+	case errKindModelUnavailable:
+		markUnusable(acct.UID, model, reason)
+		log.Printf("model unusable account=%s model=%s: %s", acct.Name, model, reason)
+		return true
+
+	case errKindParamInvalid:
+		// 请求形状/模型能力问题：换账号结果相同，不轮转、不冷却、不记错误。
+		log.Printf("upstream param invalid (no penalty) account=%s model=%s msg=%s",
+			acct.Name, model, truncateMsg(upstreamErrorText(err), 160))
+		return false
+
+	case errKindContentModeration:
+		log.Printf("upstream content moderation reject account=%s model=%s msg=%s",
+			acct.Name, model, truncateMsg(err.Error(), 120))
+		return false
+
+	case errKindAuthExpired:
+		// refresh_token 终态失效：只能重新登录，禁用是正确动作（不会自愈）。
+		h.cfg.Pool.Disable(acct.Name, reason)
+		log.Printf("account disabled (re-login required) account=%s: %s", acct.Name, reason)
+		return false
+
+	case errKindAuth:
+		// 1110 事故：这里以前是 Disable，一次 401 就把账号永久禁用，watchdog
+		// 跳过 disabled 账号 → 凭据不再刷新 → 整池 503 直到手工改 state.json。
+		//
+		// 请求路径在走到这里之前已经做过「立即刷新 token 再重试」（见
+		// chatCompletions 的 auth 重试段）。还能走到这里说明刷新后重试仍被拒，
+		// 或者根本没有 refresh_token。此时用**软**冷却而不是累计错误：
+		// NoteError 在 err_threshold=3 时给 10m 冷却，比原来的 60s 更狠，
+		// 而 0301 往往是刷新窗口的瞬态——60s 后自愈才是想要的行为。
+		h.cfg.Pool.Cooldown(acct.Name, pool.CoolSoft, h.cfg.SoftCooldown, reason)
+		log.Printf("upstream auth error (refresh+retry exhausted, soft cooldown) account=%s: %s msg=%s",
+			acct.Name, reason, truncateMsg(upstreamErrorText(err), 160))
+		return false
+
+	case errKindConcurrentLimit:
+		// 并发会话上限是瞬时错误：上游槽位释放慢，冷却反而误伤后续请求。
+		log.Printf("upstream concurrent limit (transient) account=%s msg=%s",
+			acct.Name, truncateMsg(upstreamErrorText(err), 80))
+		return false
+
+	case errKindGatewayTimeout:
+		// 上游网关后端超时（APIG.0203）：账号健康，紧接一个小请求即可 200。
+		// 1116 事故：这类 504 落进 5xx 兜底，单账号池被冷 10 分钟，所有会话
+		// 503 no_healthy_account。这里只记日志，不罚账号、不记模型不可用。
+		log.Printf("upstream gateway timeout (transient, no penalty) account=%s model=%s msg=%s",
+			acct.Name, model, truncateMsg(upstreamErrorText(err), 160))
+		return false
+
+	case errKindGatewayTransient:
+		log.Printf("upstream gateway transient (no penalty) account=%s model=%s msg=%s",
+			acct.Name, model, truncateMsg(upstreamErrorText(err), 160))
+		return false
+
+	case errKindWAFBlocked:
+		log.Printf("upstream WAF blocked (no penalty) account=%s model=%s msg=%s",
+			acct.Name, model, truncateMsg(upstreamErrorText(err), 160))
+		return false
+
+	case errKindRateLimit:
+		h.cfg.Pool.Cooldown(acct.Name, pool.CoolSoft, h.cfg.SoftCooldown, reason)
+		return false
+
+	case errKindServer:
+		h.cfg.Pool.Cooldown(acct.Name, pool.CoolErr, h.cfg.ErrCooldown, upstreamErrorText(err))
 		return false
 	}
+
+	// 未识别：仍按状态码兜底（5xx/429 走冷却，其余累计错误）。
 	var ae *upstream.ApiError
-	if errors.As(err, &ae) {
-		// 「模型对这个账号不可用」是账号能力问题，不是账号故障，必须在状态码分支
-		// **之前**判断：not registered / benefit not found 会被嵌入错误包装成
-		// 5xx，落到下面的 `ae.Status >= 500` 就把健康账号冷却 10 分钟——实测
-		// 调用一个未注册模型，整个账号被冷却，后续正常请求全部失败。
-		if reason := upstreamUnavailableReason(err); reason != "" {
-			markUnusable(acct.UID, model, reason)
-			log.Printf("model unusable account=%s model=%s: %s", acct.Name, model, reason)
-			return true
-		}
-		switch {
-		case ae.Status == 401 || ae.Code == 401:
-			h.cfg.Pool.Disable(acct.Name, "401 "+ae.Message)
-		case ae.Status == 429:
-			h.cfg.Pool.Cooldown(acct.Name, pool.CoolSoft, h.cfg.SoftCooldown, ae.Error())
-		case ae.Status == 400 && isConcurrentLimitError(ae.Message):
-			// 并发会话上限（TM.00001041）是瞬时错误：上游会话槽位会被其他请求释放，
-			// 不冷却账号——池的并发锁已防止过载，冷却反而误伤后续请求。
-			log.Printf("upstream concurrent limit (transient) account=%s msg=%s", acct.Name, truncateMsg(ae.Message, 80))
-		case ae.Status >= 500:
-			h.cfg.Pool.Cooldown(acct.Name, pool.CoolErr, h.cfg.ErrCooldown, ae.Error())
-		default:
-			h.cfg.Pool.NoteError(acct.Name, h.cfg.ErrThreshold, h.cfg.ErrCooldown)
-		}
+	if errors.As(err, &ae) && ae.Status >= 500 {
+		h.cfg.Pool.Cooldown(acct.Name, pool.CoolErr, h.cfg.ErrCooldown, ae.Error())
 		return false
 	}
 	h.cfg.Pool.NoteError(acct.Name, h.cfg.ErrThreshold, h.cfg.ErrCooldown)
 	return false
 }
 
-// isParamInvalidError 判断是否为上游「请求参数无效」类错误（InferHub.001001005）。
+// isContentModerationError 判断是否为上游的内容审查拒绝（InferHub.ModelArts.81011.403）。
+//
+// 这类响应是「这次请求的内容我不答」，跟账号健康、跟模型能力都无关：换账号逐字
+// 重放同一段内容，上游还是拒。上游把它包成 502，于是落到 `ae.Status >= 500`
+// 分支把单账号池冷 10 分钟——1109 实测长中文/敏感话题一句话就能打掉整池。
+func isContentModerationError(err error) bool {
+	kind, _ := classifyUpstreamError(err)
+	return kind == errKindContentModeration
+}
+
+// isGatewayTimeoutError 判断是否为上游网关的后端超时（APIG.0203 Backend timeout）。
+//
+// 1116 实测：两个 800+ 消息的大请求分别卡了 61–63 秒，上游网关回 504
+// APIG.0203，反代按 5xx 兜底把单账号池冷 10 分钟，两条会话 11 次重试全 503。
+// 账号本身健康——冷却到期后同一个模型小请求 2.1s 就 200。
+// isWAFBlockedError 判断是否为华为云 CloudWAF 拦截（003002002.502）。
+func isWAFBlockedError(err error) bool {
+	kind, _ := classifyUpstreamError(err)
+	return kind == errKindWAFBlocked
+}
+
+// isGatewayTransientError 判断是否为上游网关瞬时故障（APIG.0101）。
+func isGatewayTransientError(err error) bool {
+	kind, _ := classifyUpstreamError(err)
+	return kind == errKindGatewayTransient
+}
+
+func isGatewayTimeoutError(err error) bool {
+	kind, _ := classifyUpstreamError(err)
+	return kind == errKindGatewayTimeout
+}
+
+// isParamInvalidError 判断是否为上游「请求参数/能力不匹配」类错误
+// （InferHub.001001005 参数非法、001001020 多模态不匹配）。
 // 这类错误是客户端请求形状问题：换账号结果相同，绝不能冷却账号（曾因此打停整池）。
+// 判据集中在 availability.go 的 classifyUpstreamMessage，避免多份字符串表漂移。
 func isParamInvalidError(err error) bool {
-	if err == nil {
-		return false
-	}
-	var apiErr *upstream.ApiError
-	var streamErr *upstream.UpstreamError
-	var message string
-	switch {
-	case errors.As(err, &apiErr):
-		message = apiErr.Message
-	case errors.As(err, &streamErr):
-		message = streamErr.Code + " " + streamErr.Msg
-	default:
-		return false
-	}
-	low := strings.ToLower(message)
-	return strings.Contains(low, "inferhub.001001005") || strings.Contains(low, "request param is invalid")
+	kind, _ := classifyUpstreamError(err)
+	return kind == errKindParamInvalid
+}
+
+// isAuthError 判断是否为「凭据/签名被上游拒绝」类错误，即值得刷新 token 后重试的情形
+// （401、APIG.0301 decrypt token fail、APIG.0602、verify ak sk signature fail）。
+//
+// 以前判据只看 HTTP 401：上游把 0301 塞进 200 的 SSE 正文或包成 502 时，请求路径
+// 就不会触发刷新，直接落到 handleUpstreamError 里给账号上一个 60s 软冷却——
+// 2026-11-15 实测 12:54/12:56/12:58/13:00 四次冷却全是这种形态。
+func isAuthError(err error) bool {
+	kind, _ := classifyUpstreamError(err)
+	return kind == errKindAuth
 }
 
 // isConcurrentLimitError 判断是否为上游并发会话上限错误（瞬时、可重试）。
@@ -1231,7 +1798,37 @@ func (h *Handler) loadChats() {
 	if err != nil {
 		return
 	}
-	_ = json.Unmarshal(raw, &h.chats)
+	if json.Unmarshal(raw, &h.chats) != nil {
+		return
+	}
+	h.migrateAnonChats()
+}
+
+// migrateAnonChats 把历史遗留的空键 chat_id 迁到真实账号名下。
+//
+// 身份为空时 acct.Name 是空串，h.chats[""] = <chat_id>；身份修好后键变成
+// user_id，那个空键就成孤儿（既不会被读也不会被清）。单账号部署下空键必然属于
+// 当前唯一账号，直接迁移；多账号时也能确定归属（空键只可能来自身份缺失期）。
+func (h *Handler) migrateAnonChats() {
+	orphan, ok := h.chats[""]
+	if !ok {
+		return
+	}
+	delete(h.chats, "")
+	var target string
+	if accts := h.cfg.Pool.Accounts(); len(accts) == 1 {
+		target = accts[0].Name
+	}
+	if target == "" {
+		log.Printf("chats: dropped orphan chat_id=%s (account identity still unknown)", orphan)
+		h.saveChats()
+		return
+	}
+	if _, exists := h.chats[target]; !exists {
+		h.chats[target] = orphan
+	}
+	h.saveChats()
+	log.Printf("chats: migrated orphan chat_id=%s to account=%s", orphan, target)
 }
 
 func (h *Handler) saveChats() {
@@ -1243,4 +1840,116 @@ func (h *Handler) saveChats() {
 		return
 	}
 	_ = os.Rename(h.cfg.ConvStateFile+".tmp", h.cfg.ConvStateFile)
+}
+
+// ---------------------------------------------------------------------------
+// CLI 后端（codearts serve）
+// ---------------------------------------------------------------------------
+
+// isCLIModelName 只按配置判断模型是否属于 CLI 后端（与 CLI 客户端是否就绪无关）。
+func (h *Handler) isCLIModelName(model string) bool {
+	key := strings.ToLower(strings.TrimSpace(model))
+	if key == "" {
+		key = strings.ToLower(h.cfg.DefaultModel)
+	}
+	_, ok := h.cfg.CLIModels[key]
+	return ok
+}
+
+// cliModelFor 判断该模型是否应由 CLI 后端处理，并返回 CLI 侧 modelID。
+func (h *Handler) cliModelFor(model string) (string, bool) {
+	if h.cfg.CLI == nil || len(h.cfg.CLIModels) == 0 {
+		return "", false
+	}
+	key := strings.ToLower(strings.TrimSpace(model))
+	if key == "" {
+		key = strings.ToLower(h.cfg.DefaultModel)
+	}
+	id, ok := h.cfg.CLIModels[key]
+	if !ok {
+		return "", false
+	}
+	return id, true
+}
+
+// chatViaCLI 把 OpenAI 请求转成 codearts serve 的 session/message 调用。
+//
+// 说明：CLI 是 agent 内核，回复是纯文本（不返回 tool_calls）。因此 CLI 路径
+// 不支持 OpenAI 工具调用，需要工具的场景请回退到直连模型（GLM-5.2）。
+func (h *Handler) chatViaCLI(w http.ResponseWriter, r *http.Request, req *chatRequest, cliModel, affinity string) {
+	ri := requestInfoFrom(r.Context())
+	if ri != nil {
+		ri.model = req.Model
+		ri.source = "cli"
+	}
+	convID := conversationIDFor(req, affinity)
+	prompt, images := promptAndImages(req.Messages)
+	// 带工具时：CLI 是 agent 内核、不返回 OpenAI tool_calls，因此按官方对 DSML
+	// 模型的做法把工具 schema 注入 prompt，要求模型输出 ```tool_call 代码块，
+	// 再由 toolResponse 解析成标准 tool_calls。
+	toolsOn := len(req.Tools) > 0 && req.ToolChoice.Mode != "none"
+	if toolsOn {
+		wrapped := toolPrompt(prompt, req.Tools, req.ToolChoice)
+		// 工具规则是前置的：图片 Offset 是按未包装的 prompt 算的，要整体后移，
+		// 否则增量过滤会误判图片是否属于本轮。
+		shift := len(wrapped) - len(prompt)
+		for i := range images {
+			images[i].Offset += shift
+		}
+		prompt = wrapped
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 300*time.Second)
+	defer cancel()
+
+	res, err := h.cfg.CLI.Chat(ctx, cli.ChatRequest{
+		ConversationID: convID,
+		Provider:       h.cfg.CLIProvider,
+		Model:          cliModel,
+		Agent:          h.cfg.CLIAgent,
+		Prompt:         prompt,
+		Images:         images,
+	})
+	if err != nil {
+		log.Printf("cli chat failed model=%s: %v", cliModel, err)
+		ri.note("upstream_error", "codearts cli: "+truncateMsg(err.Error(), 300))
+		writeOpenAIError(w, http.StatusBadGateway, "upstream_error", "codearts cli: "+truncateMsg(err.Error(), 300))
+		return
+	}
+
+	chatID := convID
+	if !validChatID(chatID) {
+		chatID = randHex(32)
+	}
+	w.Header().Set("X-Codearts-Chat-Id", chatID)
+
+	content := res.Text
+	finish := "stop"
+	var calls []openAIToolCall
+	if toolsOn {
+		if c, rest, found := toolResponse(res.Text); found {
+			kept, dropped := filterKnownCalls(c, req.Tools)
+			if len(dropped) > 0 {
+				log.Printf("cli dropped unknown tool names model=%s: %v", cliModel, dropped)
+			}
+			if len(kept) > 0 {
+				calls = kept
+				content = rest
+				finish = "tool_calls"
+				assignCallIDs(calls)
+			} else {
+				// 全是发明出来的工具名：不回 tool_calls（否则客户端执行失败并
+				// 死循环），把剥掉调用块后的文本当普通回复。
+				content = strings.TrimSpace(rest)
+			}
+		}
+	}
+	if req.Stream {
+		if len(calls) > 0 {
+			streamCLIToolCalls(w, req.Model, calls)
+			return
+		}
+		streamCLIText(w, req.Model, content)
+		return
+	}
+	writeJSON(w, http.StatusOK, buildCompletion(req.Model, "", content, calls, finish, chatID, usageEstimateText(prompt, res.Text)))
 }
