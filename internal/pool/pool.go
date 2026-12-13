@@ -39,6 +39,8 @@ type Account struct {
 	refreshMu         sync.Mutex
 	checkinMu         sync.Mutex
 	checkin           *CheckinStatus
+	creditsStat       *upstream.CreditStat // 最近一次成功积分快照（内存，TTL 见 credits.go）
+	creditsErr        string               // 最近一次积分查询失败原因
 	lastValidated     time.Time
 	errCount          int
 	coolUntil         time.Time
@@ -235,7 +237,9 @@ func (p *Pool) List() []map[string]any {
 			"nickname":          a.UserName,
 			"user_name":         a.UserName,
 			"default_model":     a.DefaultModel,
-			"credits":           int64(0), // 保留旧字段；未查询真实余额
+			"credits":           creditsRemain(a.creditsStat),
+			"credits_stat":      a.creditsStat,
+			"credits_err":       a.creditsErr,
 			"checkin":           a.checkin,
 			"disabled":          a.disabled,
 			"cooling":           cooling,
@@ -258,11 +262,14 @@ func (p *Pool) List() []map[string]any {
 	return out
 }
 
-// Stats 汇总。
-func (p *Pool) Stats() (total, healthy, disabled, cooling int, credits int64) {
+// Stats 汇总。credits 为全部账号剩余积分合计（最近成功快照；
+// 从未查到为 nil，面板显示未查询，不伪造 0）。
+func (p *Pool) Stats() (total, healthy, disabled, cooling int, credits any) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	now := time.Now()
+	var remain float64
+	known := false
 	for _, a := range p.accounts {
 		total++
 		a.mu.Lock()
@@ -273,10 +280,23 @@ func (p *Pool) Stats() (total, healthy, disabled, cooling int, credits int64) {
 		} else {
 			healthy++
 		}
+		if a.creditsStat != nil {
+			remain += a.creditsStat.Remain
+			known = true
+		}
 		a.mu.Unlock()
 	}
-	credits = int64(healthy) // 面板「积分合计」位复用为健康数
+	if known {
+		credits = remain
+	}
 	return
+}
+
+func creditsRemain(st *upstream.CreditStat) any {
+	if st == nil {
+		return nil
+	}
+	return st.Remain
 }
 
 // Enable 解禁账号。

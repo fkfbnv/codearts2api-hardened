@@ -165,7 +165,7 @@ func TestAggregateContentModerationReturnsHTTP400(t *testing.T) {
 }
 
 func assertErrorLeftPoolHealthy(t *testing.T, p interface {
-	Stats() (int, int, int, int, int64)
+	Stats() (int, int, int, int, any)
 	List() []map[string]any
 }) {
 	t.Helper()

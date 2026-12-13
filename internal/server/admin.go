@@ -15,8 +15,11 @@ import (
 	"codearts2api/internal/upstream"
 )
 
-// adminOverview 面板总览。
+// adminOverview 面板总览。积分余额走 5 分钟缓存快照，过期才打上游。
 func (h *Handler) adminOverview(w http.ResponseWriter, r *http.Request) {
+	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
+	h.cfg.Pool.RefreshCreditsStale(ctx)
+	cancel()
 	total, healthy, disabled, cooling, credits := h.cfg.Pool.Stats()
 	models := h.modelList()
 	ids := make([]map[string]any, 0, len(models))
@@ -213,7 +216,7 @@ type actionResult struct {
 	Message string  `json:"message,omitempty"`
 }
 
-// adminCredits 保留旧路由，校验/刷新登录态；不把它当作真实积分查询。
+// adminCredits 校验/刷新登录态，并强制刷新积分余额快照（忽略缓存 TTL）。
 func (h *Handler) adminCredits(w http.ResponseWriter, r *http.Request) {
 	body, err := readUIDBody(r)
 	if err != nil {
@@ -243,6 +246,11 @@ func (h *Handler) adminCredits(w http.ResponseWriter, r *http.Request) {
 			} else {
 				res.OK = true
 				res.Message = "ok"
+				ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
+				if st := h.cfg.Pool.RefreshCredits(ctx, uid); st != nil {
+					res.Credits = st.Remain
+				}
+				cancel()
 			}
 			mu.Lock()
 			results = append(results, res)

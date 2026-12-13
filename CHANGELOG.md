@@ -2,6 +2,18 @@
 
 本文件记录本维护分支相对上游 [HITZY2002/codearts2api](https://github.com/HITZY2002/codearts2api) 的改动。
 
+## v1.0.8 — 2026-12-13
+
+### 面板积分余额（移植上游 credits.go，致谢 HITZY2002/codearts2api）
+
+- 上游 12-02 新增 `snap-manager/v1/statistics/plugin` 积分统计端点
+  （AK/SK 签名 + `Agent-Type: PromptCenter`），本分支此前走的 opengw
+  福利余额端点已下线，故一直显示「未查询」。实测账号可查真实余额
+  （总/已用/剩余、基础/赠送/按需拆分、即将过期、套餐到期日）。
+- 面板账号行与运行状态 chip 显示剩余积分；5 分钟缓存快照（过期才打
+  上游），「校验账号」强制刷新；查询失败保留上一份成功快照，从未查到
+  显示「未查询」，不伪造 0。
+
 ## v1.0.7 — 2026-12-13
 
 ### 移植上游修复（致谢 HITZY2002/codearts2api #21/#23）

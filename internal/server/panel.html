@@ -403,7 +403,12 @@ function renderRuntime(data){
   chips.push(`<span class="chip">上游上限 ${bl.upstream_mb ?? 10}MB · 413 ${bl.upstream_413 ?? 0}</span>`);
   chips.push(`<span class="chip">最大请求 ${fmtBytes(bl.max_request_bytes)}</span>`);
   if (bl.last_413_at) chips.push(`<span class="chip">最近 413 ${escapeHtml(fmtTime(bl.last_413_at))}</span>`);
-  chips.push(`<span class="chip">积分余额 未查询（上游福利通道已下线）</span>`);
+  const remain = data.stats?.credits;
+  if (remain === null || remain === undefined){
+    chips.push(`<span class="chip">积分余额 未查询</span>`);
+  } else {
+    chips.push(`<span class="chip">积分余额 <strong>${Number(remain).toLocaleString(undefined,{maximumFractionDigits:2})}</strong> 分</span>`);
+  }
   if (!cli.enabled){
     chips.push(`<span class="chip">CLI 后端 已关闭</span>`);
   } else {
@@ -471,7 +476,9 @@ function render(data){
           <div><strong>${escapeHtml(a.nickname || "未命名")}</strong></div>
           <div class="mono muted" title="${escapeHtml(a.uid||"")}">${escapeHtml(shortUID(a.uid))}</div>
         </td>
-        <td><div class="${a.checkin && !a.checkin.ok ? 'muted' : ''}">${escapeHtml(a.checkin?.message || "尚未查询")}</div><div class="muted" style="font-size:11px">${a.checkin ? escapeHtml(fmtTime(a.checkin.checked_at)) : ""}</div></td>
+        <td><div class="${a.checkin && !a.checkin.ok ? 'muted' : ''}">${escapeHtml(a.checkin?.message || "尚未查询")}</div><div class="muted" style="font-size:11px">${a.checkin ? escapeHtml(fmtTime(a.checkin.checked_at)) : ""}</div>
+          <div style="font-size:12px;margin-top:4px">${a.credits_stat ? `积分余额 <strong>${Number(a.credits_stat.remain).toLocaleString(undefined,{maximumFractionDigits:2})}</strong> / ${Number(a.credits_stat.total).toLocaleString(undefined,{maximumFractionDigits:2})} 分` : "积分余额 未查询"}${a.credits_stat?.expires_at ? `<span class="muted"> · 套餐至 ${escapeHtml(a.credits_stat.expires_at)}</span>` : ""}</div>
+          ${a.credits_stat ? `<div class="muted" style="font-size:11px">基础 ${Number(a.credits_stat.basic?.remain??0).toLocaleString(undefined,{maximumFractionDigits:2})} · 赠送 ${Number(a.credits_stat.bonus?.remain??0).toLocaleString(undefined,{maximumFractionDigits:2})}${a.credits_stat.expiring ? ` · 即将过期 ${Number(a.credits_stat.expiring).toLocaleString(undefined,{maximumFractionDigits:2})}` : ""} · ${escapeHtml(fmtTime(a.credits_stat.fetched_at ? new Date(a.credits_stat.fetched_at*1000).toISOString() : ""))} 更新</div>` : (a.credits_err ? `<div class="muted" style="font-size:11px" title="${escapeAttr(a.credits_err)}">查询失败</div>` : "")}</td>
         <td>${statusBadge(a)}${a.err_count?` <span class="badge info">err ${a.err_count}</span>`:""}</td>
         <td><div class="muted">${escapeHtml(reason)}</div><div class="mono muted" style="font-size:11px">${escapeHtml(a.cooling ? `${until}${countdown ? "（剩 "+countdown+"）" : ""}` : until)}</div></td>
         <td>

@@ -121,8 +121,9 @@ curl -X POST http://127.0.0.1:7866/v1/chat/completions \
 - **账号详情**：token 剩余、到期时间、并发占用、冷却倒计时、`cool_kind`。
 - **运行状态**：本地 32MB / 上游 10MiB 的 413 计数、最大请求体积、CLI 后端
   （开关、地址、模型数、多模态模型、健康状态）。
-- 真实积分余额不可查：上游福利余额端点已下线（`4000 invalid channel` / `404`），
-  面板显示「未查询」，不展示推测值。
+- **积分余额**：面板显示真实剩余积分（上游 `statistics/plugin`，含基础/赠送
+  拆分与套餐到期日），5 分钟缓存，「校验账号」强制刷新；查不到显示「未查询」，
+  不展示推测值。
 
 流式请求设置 `"stream_options":{"include_usage":true}` 后，会在 `[DONE]` 前返回一次
 `choices: []` 的 usage chunk；其余 chunk 的 `usage` 为 `null`。未启用时不返回 usage。
