@@ -1151,6 +1151,26 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 					"upstream content moderation rejected this request: "+truncateMsg(serr.Error(), 200))
 				return
 			}
+			if isWAFBlockedError(serr) {
+				// CloudWAF 拦截：平台风控终点，换账号重放同样被拦。不轮转、
+				// 不冷却，直接把真实原因回给客户端（上游 #21）。
+				h.handleUpstreamError(ri, acct, model, serr) // 只记日志，不动账号
+				writeOpenAIError(w, http.StatusBadGateway, "upstream_waf_blocked",
+					"upstream WAF blocked this request: "+truncateMsg(serr.Error(), 200))
+				return
+			}
+			if isGatewayTransientError(serr) {
+				// 网关瞬时故障（APIG.0101）：不罚账号、不记模型不可用；
+				// 多账号时换号再试，单账号直接回 502 让客户端稍后重试。
+				h.handleUpstreamError(ri, acct, model, serr) // 只记日志，不动账号
+				if !h.hasFreshCandidate(model, tried) {
+					w.Header().Set("Retry-After", "20")
+					writeOpenAIError(w, http.StatusBadGateway, "upstream_gateway_transient",
+						"upstream gateway transient error: "+truncateMsg(serr.Error(), 200))
+					return
+				}
+				continue
+			}
 			if isGatewayTimeoutError(serr) {
 				// 网关后端超时（APIG.0203）：账号健康，只是这次请求上游 60s 没
 				// 出首字节。不冷却账号；多账号时换号再试，单账号直接给 504。
@@ -1214,7 +1234,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 				if errors.As(werr, &pre) {
 					kind, reason := classifyUpstreamError(pre.Err)
 					h.handleUpstreamError(ri, acct, model, pre.Err)
-					if kind == errKindModelUnavailable && h.hasFreshCandidate(model, tried) {
+					if (kind == errKindModelUnavailable || kind == errKindGatewayTransient) && h.hasFreshCandidate(model, tried) {
 						// 响应头尚未写出，还有没试过的健康账号就直接换号重试
 						//（多账号时 B 可能有权限）。
 						continue
@@ -1237,6 +1257,13 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 					case errKindRateLimit, errKindConcurrentLimit:
 						writeOpenAIError(w, http.StatusTooManyRequests, "rate_limit",
 							"upstream busy: "+truncateMsg(pre.Err.Error(), 200))
+					case errKindWAFBlocked:
+						writeOpenAIError(w, http.StatusBadGateway, "upstream_waf_blocked",
+							"upstream WAF blocked this request: "+truncateMsg(pre.Err.Error(), 200))
+					case errKindGatewayTransient:
+						w.Header().Set("Retry-After", "20")
+						writeOpenAIError(w, http.StatusBadGateway, "upstream_gateway_transient",
+							"upstream gateway transient error: "+truncateMsg(pre.Err.Error(), 200))
 					case errKindGatewayTimeout:
 						w.Header().Set("Retry-After", "20")
 						writeOpenAIError(w, http.StatusGatewayTimeout, "upstream_timeout",
@@ -1255,7 +1282,8 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 					log.Printf("model unusable account=%s model=%s: %s", acct.Name, model, reason)
 				} else if kind, _ := classifyUpstreamError(werr); kind != errKindParamInvalid &&
 					kind != errKindContentModeration && kind != errKindConcurrentLimit &&
-					kind != errKindGatewayTimeout {
+					kind != errKindGatewayTimeout && kind != errKindGatewayTransient &&
+					kind != errKindWAFBlocked {
 					h.cfg.Pool.NoteError(acct.Name, h.cfg.ErrThreshold, h.cfg.ErrCooldown)
 				}
 			} else {
@@ -1282,6 +1310,26 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 				writeOpenAIError(w, http.StatusBadRequest, "content_filter",
 					"upstream content moderation rejected this request: "+truncateMsg(aerr.Error(), 200))
 				return
+			}
+			if isWAFBlockedError(aerr) {
+				// CloudWAF 拦截：平台风控终点，换账号重放同样被拦。不轮转、
+				// 不冷却，直接把真实原因回给客户端（上游 #21）。
+				h.handleUpstreamError(ri, acct, model, aerr) // 只记日志，不动账号
+				writeOpenAIError(w, http.StatusBadGateway, "upstream_waf_blocked",
+					"upstream WAF blocked this request: "+truncateMsg(aerr.Error(), 200))
+				return
+			}
+			if isGatewayTransientError(aerr) {
+				// 网关瞬时故障（APIG.0101）：不罚账号、不记模型不可用；
+				// 多账号时换号再试，单账号直接回 502 让客户端稍后重试。
+				h.handleUpstreamError(ri, acct, model, aerr) // 只记日志，不动账号
+				if !h.hasFreshCandidate(model, tried) {
+					w.Header().Set("Retry-After", "20")
+					writeOpenAIError(w, http.StatusBadGateway, "upstream_gateway_transient",
+						"upstream gateway transient error: "+truncateMsg(aerr.Error(), 200))
+					return
+				}
+				continue
 			}
 			if isGatewayTimeoutError(aerr) {
 				// 网关后端超时（APIG.0203）：见流式路径同名分支——不冷却账号，
@@ -1594,6 +1642,16 @@ func (h *Handler) handleUpstreamError(ri *requestInfo, acct *pool.Account, model
 			acct.Name, model, truncateMsg(upstreamErrorText(err), 160))
 		return false
 
+	case errKindGatewayTransient:
+		log.Printf("upstream gateway transient (no penalty) account=%s model=%s msg=%s",
+			acct.Name, model, truncateMsg(upstreamErrorText(err), 160))
+		return false
+
+	case errKindWAFBlocked:
+		log.Printf("upstream WAF blocked (no penalty) account=%s model=%s msg=%s",
+			acct.Name, model, truncateMsg(upstreamErrorText(err), 160))
+		return false
+
 	case errKindRateLimit:
 		h.cfg.Pool.Cooldown(acct.Name, pool.CoolSoft, h.cfg.SoftCooldown, reason)
 		return false
@@ -1628,6 +1686,18 @@ func isContentModerationError(err error) bool {
 // 1116 实测：两个 800+ 消息的大请求分别卡了 61–63 秒，上游网关回 504
 // APIG.0203，反代按 5xx 兜底把单账号池冷 10 分钟，两条会话 11 次重试全 503。
 // 账号本身健康——冷却到期后同一个模型小请求 2.1s 就 200。
+// isWAFBlockedError 判断是否为华为云 CloudWAF 拦截（003002002.502）。
+func isWAFBlockedError(err error) bool {
+	kind, _ := classifyUpstreamError(err)
+	return kind == errKindWAFBlocked
+}
+
+// isGatewayTransientError 判断是否为上游网关瞬时故障（APIG.0101）。
+func isGatewayTransientError(err error) bool {
+	kind, _ := classifyUpstreamError(err)
+	return kind == errKindGatewayTransient
+}
+
 func isGatewayTimeoutError(err error) bool {
 	kind, _ := classifyUpstreamError(err)
 	return kind == errKindGatewayTimeout

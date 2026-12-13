@@ -2,6 +2,20 @@
 
 本文件记录本维护分支相对上游 [HITZY2002/codearts2api](https://github.com/HITZY2002/codearts2api) 的改动。
 
+## v1.0.7 — 2026-12-13
+
+### 移植上游修复（致谢 HITZY2002/codearts2api #21/#23）
+
+- **CloudWAF/APIG 网关故障不冷却整池**（上游 #21）：新增
+  `errKindWAFBlocked`（`inferhub.maas.003002002.502` + CloudWAF/「访问被拦截」
+  双条件，终点直接返回不轮转）与 `errKindGatewayTransient`（APIG.0101
+  换号轮转、不再标记模型不可用 30 分钟）；typed 401 在分类入口优先守卫，
+  正文带 WAF 文案也不误判。流式已开始后同类错误只记日志不罚。
+- **参数错误不冷却账号**（上游 #23）：`001001014`（tool type invalid）、
+  `001001017`（length over limit）、`001001028`（top_p cannot be zero）
+  加入 ParamInvalid。max_tokens 保留全局封顶 65536，不采纳上游回 400；
+  top_p=0 不拒，由错误码分类兜底。
+
 ## v1.0.6 — 2026-11-30
 
 ### 实弹验证（2026-11-30，云端 7866）

@@ -250,6 +250,14 @@ const (
 	// 紧接着发一个小请求照样 200。1116 实测两个 800+ 消息的大请求撞上 60s，
 	// 落到 5xx 兜底把单账号池冷 10 分钟，所有会话 503 no_healthy_account。
 	errKindGatewayTimeout
+	// errKindGatewayTransient 上游网关瞬时故障（APIG.0101 路由未发布/网关层
+	// 404）。平台层问题而非账号或模型问题：换号轮转、不罚账号、不记模型
+	// 不可用（移植上游 #21；此前归 ModelUnavailable 会标记 30 分钟）。
+	errKindGatewayTransient
+	// errKindWAFBlocked 华为云 CloudWAF 拦截（inferhub.maas.003002002.502）。
+	// 平台风控层终点错误：换账号重放同样被拦，不轮转、不罚账号，直接返回
+	// （移植上游 #21；此前落 5xx 兜底冷却整池 10 分钟）。
+	errKindWAFBlocked
 	// errKindServer 真正的上游 5xx。
 	errKindServer
 )
@@ -272,6 +280,10 @@ func (k upstreamErrorKind) String() string {
 		return "rate_limit"
 	case errKindGatewayTimeout:
 		return "gateway_timeout"
+	case errKindGatewayTransient:
+		return "gateway_transient"
+	case errKindWAFBlocked:
+		return "waf_blocked"
 	case errKindServer:
 		return "server"
 	}
@@ -322,6 +334,15 @@ func upstreamErrorText(err error) string {
 
 // classifyUpstreamError 把错误分类成 (类别, 人类可读原因)。
 func classifyUpstreamError(err error) (upstreamErrorKind, string) {
+	// 401 优先守卫：typed ApiError 的 401 是凭据问题，即使正文带 WAF/网关
+	// 文案也不能被文案分类带偏（refresh_token 终态失效除外，仍走 AuthExpired）。
+	var ae401 *upstream.ApiError
+	if errors.As(err, &ae401) && ae401.Status == http.StatusUnauthorized {
+		if kind, reason := classifyUpstreamMessage(upstreamErrorText(err)); kind == errKindAuthExpired {
+			return kind, reason
+		}
+		return errKindAuth, "上游返回 401，凭据被拒（可刷新后重试）"
+	}
 	if kind, reason := classifyUpstreamMessage(upstreamErrorText(err)); kind != errKindUnknown {
 		return kind, reason
 	}
@@ -352,6 +373,11 @@ func classifyUpstreamMessage(msg string) (upstreamErrorKind, string) {
 	// --- 请求形状 / 模型能力不匹配：换账号无用 ---
 	case containsCode(low, "001001005") || strings.Contains(low, "request param is invalid"):
 		return errKindParamInvalid, "上游判定请求参数非法（InferHub.001001005）"
+	case containsCode(low, "001001014") || containsCode(low, "001001017") ||
+		containsCode(low, "001001028"):
+		// 上游 #23：tool type invalid / length over limit / top_p cannot be
+		// zero 都是客户端参数问题，换账号结果相同，绝不冷却账号。
+		return errKindParamInvalid, "上游判定请求参数非法（InferHub.001001014/017/028）"
 	case containsCode(low, "001001020") || strings.Contains(low, "multimodal"):
 		return errKindParamInvalid, "该模型不支持本次消息形态（多模态不匹配，InferHub.001001020）"
 	// 「始终思考」的模型收到关闭思考参数：上游包成 502
@@ -360,6 +386,12 @@ func classifyUpstreamMessage(msg string) (upstreamErrorKind, string) {
 	case strings.Contains(low, "modelarts.81001") || strings.Contains(low, "始终思考") ||
 		strings.Contains(low, "不支持关闭思考"):
 		return errKindParamInvalid, "模型不支持关闭思考（reasoning_effort 需用 low/high/max）"
+
+	// --- CloudWAF 拦截：平台风控终点，不轮转、不罚账号 ---
+	// 双条件防误判：错误码 003002002.502 且带 cloudwaf/「访问被拦截」特征。
+	case containsCode(low, "003002002.502") &&
+		(strings.Contains(low, "cloudwaf") || strings.Contains(low, "访问被拦截")):
+		return errKindWAFBlocked, "华为云 CloudWAF 拦截了本次请求（平台风控，与账号无关）"
 
 	// --- 模型级不可用：不罚账号，记「账号×模型」 ---
 	// 上游 #11：无权类错误集合比逐个错误码更全（含大小写变体），放最前；
@@ -372,8 +404,6 @@ func classifyUpstreamMessage(msg string) (upstreamErrorKind, string) {
 		return errKindModelUnavailable, "限时福利未领取或已过期"
 	case containsCode(low, "000010051") || strings.Contains(low, "无权调用该模型"):
 		return errKindModelUnavailable, "账号无权调用该模型（企业侧未开通）"
-	case containsCode(low, "apig.0101") || strings.Contains(low, "api does not exist or has not been published"):
-		return errKindModelUnavailable, "模型在上游网关上不可用（未发布或路由不存在）"
 
 	// --- 并发/排队：瞬时 ---
 	case containsCode(low, "00001041") || strings.Contains(low, "并发会话"):
@@ -382,6 +412,10 @@ func classifyUpstreamMessage(msg string) (upstreamErrorKind, string) {
 	// --- 网关后端超时：瞬时，与账号无关 ---
 	// APIG.0203 = 上游网关等后端响应超时（实测约 60s 掐断）。账号本身健康，
 	// 紧接一个小请求即可 200，绝不能把账号扔进 10 分钟冷却。
+	case containsCode(low, "apig.0101") || strings.Contains(low, "api does not exist or has not been published"):
+		// 上游 #21：APIG.0101 是网关层瞬时/路由问题，换号轮转、不罚账号、
+		// 不记模型不可用（此前标记 30 分钟，网关恢复后仍被误杀）。
+		return errKindGatewayTransient, "上游网关瞬时故障（APIG.0101，换号重试）"
 	case containsCode(low, "apig.0203") || strings.Contains(low, "backend timeout"):
 		return errKindGatewayTimeout, "上游网关后端超时（APIG.0203，瞬时，稍后重试）"
 

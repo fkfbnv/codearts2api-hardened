@@ -28,7 +28,7 @@ func TestClassifyUpstreamMessage(t *testing.T) {
 		// ModelArts.81001.400，曾落进 5xx 兜底把整池冷 10 分钟。
 		{"codearts api code=502 http=502 path=/api/v2/chat/completions msg=InferHub.ModelArts.81001.400 该模型始终思考，不支持关闭思考；请使用 low、high 或 max。", errKindParamInvalid},
 		{"codearts error code=TM.000010051 msg=无权调用该模型", errKindModelUnavailable},
-		{"codearts error code=InferHub.APIG.0101.404 msg=The API does not exist or has not been published in the environment", errKindModelUnavailable},
+		{"codearts error code=InferHub.APIG.0101.404 msg=The API does not exist or has not been published in the environment", errKindGatewayTransient},
 		{"codearts error code=InferHub.002002009.404 msg=model is not registered", errKindModelUnavailable},
 		{"codearts error code=InferHub.4004.200 msg=benefit not found", errKindModelUnavailable},
 		{"codearts error code=InferHub.ModelArts.81011.403 msg=抱歉，我无法提供关于您提问内容的建议", errKindContentModeration},
@@ -58,7 +58,6 @@ func TestClassifyUpstreamMessage(t *testing.T) {
 func TestModelUnavailableReasonsStayDetected(t *testing.T) {
 	for _, msg := range []string{
 		"codearts error code=TM.000010051 msg=无权调用该模型",
-		"codearts error code=InferHub.APIG.0101.404 msg=not published",
 		"codearts error code=InferHub.002002009.404 msg=model is not registered",
 	} {
 		if reason := upstreamUnavailableReasonText(msg); reason == "" {

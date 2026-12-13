@@ -23,7 +23,7 @@ func TestUpstreamUnavailableReason(t *testing.T) {
 		{`dial tcp: i/o timeout`, ""},
 		// 1109 实测：glm-5.3-flash 走上游网关报 APIG.0101.404，被当 5xx 把单账号池
 		// 冷 10 分钟。它是模型级结论（路由不存在/未发布），绝不能罚账号。
-		{`codearts api code=502 http=502 path=/api/v2/chat/completions msg=InferHub.APIG.0101.404 The API does not exist or has not been published in the environment`, "上游网关"},
+		{`codearts api code=502 http=502 path=/api/v2/chat/completions msg=InferHub.APIG.0101.404 The API does not exist or has not been published in the environment`, ""}, // v1.0.7 起 0101 归网关瞬时，不记模型不可用
 		// 内容审查拒绝不是「模型不可用」——换话题就能用，不能记进可用性缓存。
 		{`codearts api code=502 http=502 msg=InferHub.ModelArts.81011.403 抱歉，我无法提供关于您提问内容的建议。`, ""},
 		// 「始终思考」模型拒绝关闭思考：请求形状问题，不是模型不可用
@@ -214,14 +214,14 @@ func TestAPIG0101DoesNotCoolAccount(t *testing.T) {
 		Code: 502, Status: 502, Path: "/api/v2/chat/completions",
 		Message: "InferHub.APIG.0101.404 The API does not exist or has not been published in the environment",
 	}
-	if !h.handleUpstreamError(nil, p.Get("u-apig"), "glm-5.3-flash", err502) {
-		t.Error("APIG.0101 应判为模型级错误，让调用方立即结束轮转")
+	if h.handleUpstreamError(nil, p.Get("u-apig"), "glm-5.3-flash", err502) {
+		t.Error("APIG.0101 应判为网关瞬时（v1.0.7 移植上游 #21），不下架模型")
 	}
 	if !p.Healthy("u-apig") {
 		t.Fatal("APIG.0101 不得冷却账号（否则单账号池整瘫 10 分钟）")
 	}
-	if st, _ := modelAvailability("u-apig", "glm-5.3-flash"); st != availUnusable {
-		t.Error("应记为模型不可用")
+	if st, _ := modelAvailability("u-apig", "glm-5.3-flash"); st == availUnusable {
+		t.Error("网关瞬时不得把模型记成不可用")
 	}
 }
 
@@ -296,10 +296,10 @@ func TestStreamBodyModelErrorRecognized(t *testing.T) {
 		Code: "InferHub.APIG.0101.404",
 		Msg:  "The API does not exist or has not been published in the environment",
 	}
-	if upstreamUnavailableReason(streamErr) == "" {
-		t.Fatal("SSE 正文里的 APIG.0101 应判为模型不可用")
+	if upstreamUnavailableReason(streamErr) != "" {
+		t.Fatal("SSE 正文里的 APIG.0101 应判为网关瞬时而非模型不可用（v1.0.7）")
 	}
-	if upstreamUnavailableReasonText(streamErr.Error()) == "" {
-		t.Fatal("正文判据应与错误对象判据一致")
+	if kind, _ := classifyUpstreamError(streamErr); kind != errKindGatewayTransient {
+		t.Fatalf("SSE 正文里的 APIG.0101 应判为网关瞬时，got %v", kind)
 	}
 }
