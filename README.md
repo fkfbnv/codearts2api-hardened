@@ -1,17 +1,58 @@
 # CodeArts2API
 
-> 华为云 CodeArts Agent（盘古助手/码道）的 OpenAI 兼容代理。**无需运行 CodeArts Agent
-> 客户端**，纯 Go 直连华为云 API，多账号轮转 + token 自动续期 + WebUI。
+**面向码道重度用户的生产级账号池网关**——华为云 CodeArts Agent（盘古助手/码道）的
+OpenAI 兼容代理。**无需运行 CodeArts Agent 客户端**，纯 Go 直连华为云 API，
+多账号轮转 + token 自动续期 + WebUI 面板。
 
-## 参考项目
+**真实积分面板可见 · WAF/网关故障不误冷却账号池 · 图片超限自动压缩保会话 ·
+每日签到自动领 · 参数错误不罚账号**
 
-本项目是 [Sliverkiss](https://github.com/Sliverkiss) 同系列开源项目的延伸实现，架构与运维形态参考了以下仓库：
+兼容 OpenCode、Pi、Cherry Studio、SillyTavern、Cline/Roo Code 等一切能填
+OpenAI 兼容地址的客户端，地址填 `http://127.0.0.1:7866/v1`，密钥用你自己设的
+`api_key`。
 
-- [workbuddy2api](https://github.com/Sliverkiss/workbuddy2api) — WorkBuddy CN OpenAI 兼容反代（账号池 / 轮转 / 签到架构）
-- [traework2api](https://github.com/Sliverkiss/traework2api) — TRAE Work OpenAI 兼容反代（零依赖 Go 骨架）
-- [qoderwork2api](https://github.com/Sliverkiss/qoderwork2api) — QoderWork CN OpenAI 兼容反代（OAuth 授权流程）
+## 下载即用（三条路径任选）
 
-感谢原作者的开源与优秀设计。
+### 1. Windows 一键包（不装 Go）
+
+从 [Releases](../../releases) 下载 `codearts2api-windows.zip`，解压后双击
+`start.cmd`：首次自动生成 `config.json` 和 `api_key.txt`（监听
+`127.0.0.1:7866`），引导华为云登录，隐藏启动网关，并打开面板。
+面板登录密码用 `api_key.txt` 里的 key。
+
+### 2. Docker（GHCR 镜像，随 v1.0.9 tag 发布）
+
+```bash
+git clone https://github.com/fkfbnv/codearts2api-hardened.git
+cd codearts2api-hardened
+cp config.example.json config.json
+echo "CA2A_API_KEY=$(openssl rand -hex 24)" > .env
+mkdir -p auths data
+docker compose pull && docker compose up -d
+```
+
+镜像：`ghcr.io/fkfbnv/codearts2api-hardened:latest`（linux/amd64、linux/arm64）。
+想自己构建就用 `docker compose up -d --build`，注意 `--build` 会把本地镜像打成
+同名 `latest` 遮蔽 GHCR 版，之后 `pull` 前先删掉本地同名镜像。
+
+### 3. Linux / macOS 二进制
+
+从 [Releases](../../releases) 下载对应平台包
+（`codearts2api-hardened_<版本>_<linux|darwin>_<amd64|arm64>.tar.gz`），
+解压后：
+
+```bash
+cp config.example.json config.json
+export CA2A_API_KEY=$(openssl rand -hex 24)
+./login.sh        # 华为云账号登录，凭证落盘 auths/
+./codearts2api -config config.json
+```
+
+macOS 二进制未签名，Gatekeeper 可能拦截：右键点文件选「打开」确认一次，
+或执行 `xattr -d com.apple.quarantine ./codearts2api` 去掉隔离标记。
+
+启动后浏览器打开 **http://127.0.0.1:7866/** 即 WebUI 面板：账号/token 状态、
+真实积分余额、模型健康矩阵、最近请求与错误分类。
 
 ## 本分支说明
 
@@ -28,11 +69,21 @@
 - **会话心跳**：直连路径按账号发送 busy/idle 心跳与稳定会话头，缓解上游并发闸。
 - **错误分类与账号池保护**：模型无权 / 参数非法 / 内容审查 / 网关超时分类处理，
   不再因为一次 504 或一次 `81001` 冷却整池；成功请求会自动清掉早先的冷却与错误记录。
+  已移植上游 2026-12-08 修复：CloudWAF/APIG 网关故障不冷却整池（#21）、
+  参数错误不冷却账号（#23），以及面板真实积分余额（上游 credits.go）。
 - **预流错误返回真实状态码**：上游先发角色帧再拒绝时，不再退化成 `200 + SSE error`。
 - **请求体上限 8MB → 32MB**，图片/视频分片原样透传，`/v1/models` 过滤上游脏条目。
 - **签到**覆盖 PORTAL 通道并按活动 type 领取，模型目录缓存落盘。
 
-上游自 2026-11-11 后无新提交，本分支独立维护；具体差异以 `git log` 为准。
+## 参考项目
+
+本项目是 [Sliverkiss](https://github.com/Sliverkiss) 同系列开源项目的延伸实现，架构与运维形态参考了以下仓库：
+
+- [workbuddy2api](https://github.com/Sliverkiss/workbuddy2api) — WorkBuddy CN OpenAI 兼容反代（账号池 / 轮转 / 签到架构）
+- [traework2api](https://github.com/Sliverkiss/traework2api) — TRAE Work OpenAI 兼容反代（零依赖 Go 骨架）
+- [qoderwork2api](https://github.com/Sliverkiss/qoderwork2api) — QoderWork CN OpenAI 兼容反代（OAuth 授权流程）
+
+感谢原作者的开源与优秀设计。
 
 ## 给 AI agent 的入口
 
@@ -61,8 +112,8 @@ make windows          # 或 Windows：4 个 exe
 make test
 ```
 
-发布产物目前只有 Windows（四件套 + 一键启动 zip）；Linux 用 `make linux`
-自己编译，或用仓库里的 Dockerfile / docker-compose。
+发布产物：Windows 一键启动 zip + windows/linux/darwin × amd64/arm64 多平台包
+（随 tag 由 CI 构建，附 sha256sums.txt）；也可以用 GHCR 镜像或 `make linux` 自行编译。
 
 ### Windows 一键启动（不装 Go 的人）
 
@@ -233,10 +284,11 @@ sudo cp deploy/codearts2api.service /etc/systemd/system/
 # 编辑 /opt/codearts2api/.env 写 CA2A_API_KEY，改好 config.json
 sudo systemctl daemon-reload && sudo systemctl enable --now codearts2api
 
-# 或 Docker
-export CA2A_API_KEY=你的随机密钥
+# 或 Docker（GHCR 镜像随 v1.0.9 tag 发布）
+echo "CA2A_API_KEY=$(openssl rand -hex 24)" > .env
 mkdir -p auths data
-docker compose up -d --build
+docker compose pull && docker compose up -d
+# 本地构建备选：docker compose up -d --build（会遮蔽同名 GHCR latest，见上）
 ```
 
 ## 环境变量配置

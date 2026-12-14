@@ -2,6 +2,21 @@
 
 本文件记录本维护分支相对上游 [HITZY2002/codearts2api](https://github.com/HITZY2002/codearts2api) 的改动。
 
+## v1.0.9 — 2026-12-13
+
+### 下载即用（无代码逻辑变更）
+
+- README 首屏重写：定位句、卖点与三条启动路径（Windows 一键包 / Docker /
+  Linux·macOS 二进制）置顶，兼容客户端说明前置，参考项目下移，
+  修正「上游无新提交」过期表述（已移植上游 2026-12-08 修复）。
+- 新增 GHCR 多架构镜像 CI（`.github/workflows/docker.yml`，tag 触发，
+  linux/amd64 + linux/arm64，latest 仅稳定 tag）；镜像随 v1.0.9 tag 发布。
+- Release CI 扩多平台：windows/linux/darwin × amd64/arm64 四件套打包，
+  附 sha256sums.txt，保留 Windows 一键启动 zip。macOS 二进制未签名，
+  Gatekeeper 提示见 README。
+- docker-compose 改为优先 pull GHCR 镜像（保留 build 备选并注明遮蔽提醒），
+  `CA2A_API_KEY` 改从 `.env` 读取，不再写死在 compose 里。
+
 ## v1.0.8 — 2026-12-13
 
 ### 面板积分余额（移植上游 credits.go，致谢 HITZY2002/codearts2api）
