@@ -2,6 +2,17 @@
 
 本文件记录本维护分支相对上游 [HITZY2002/codearts2api](https://github.com/HITZY2002/codearts2api) 的改动。
 
+## v1.0.10 — 2026-12-19
+
+### 安全加固
+
+- 空 API key 时仅允许 loopback 访问并在启动时输出 WARNING，避免无鉴权
+  暴露到局域网/公网。
+- OAuth 错误页输出转义，防反射型 XSS。
+- 面板响应加 CSP、X-Content-Type-Options: nosniff、X-Frame-Options: DENY
+  安全头，状态文本写入改转义。
+- 新增安全回归测试，存量测试改用 loopback helper；go vet 与全量测试通过。
+
 ## v1.0.9 — 2026-12-13
 
 ### 下载即用（无代码逻辑变更）

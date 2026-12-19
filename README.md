@@ -20,7 +20,7 @@ OpenAI 兼容地址的客户端，地址填 `http://127.0.0.1:7866/v1`，密钥�
 `127.0.0.1:7866`），引导华为云登录，隐藏启动网关，并打开面板。
 面板登录密码用 `api_key.txt` 里的 key。
 
-### 2. Docker（GHCR 镜像，随 v1.0.9 tag 发布）
+### 2. Docker（GHCR 镜像，随 v1.0.10 tag 发布）
 
 ```bash
 git clone https://github.com/fkfbnv/codearts2api-hardened.git
@@ -284,7 +284,7 @@ sudo cp deploy/codearts2api.service /etc/systemd/system/
 # 编辑 /opt/codearts2api/.env 写 CA2A_API_KEY，改好 config.json
 sudo systemctl daemon-reload && sudo systemctl enable --now codearts2api
 
-# 或 Docker（GHCR 镜像随 v1.0.9 tag 发布）
+# 或 Docker（GHCR 镜像随 v1.0.10 tag 发布）
 echo "CA2A_API_KEY=$(openssl rand -hex 24)" > .env
 mkdir -p auths data
 docker compose pull && docker compose up -d
