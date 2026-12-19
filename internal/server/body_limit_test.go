@@ -44,7 +44,7 @@ func TestOversizedUpstreamBodyReturns413WithoutTouchingPool(t *testing.T) {
 	}
 
 	rec := httptest.NewRecorder()
-	h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(string(reqBody))))
+	h.ServeHTTP(rec, newLoopbackRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(string(reqBody))))
 
 	if called.Load() {
 		t.Fatal("oversized request must not reach the upstream")

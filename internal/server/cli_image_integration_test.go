@@ -72,7 +72,7 @@ func TestChatCompletionsCLIImage(t *testing.T) {
 		`{"type":"image","mediaType":"image/png","dataUrl":"` + dataURL + `"}]}]}`
 
 	rec := httptest.NewRecorder()
-	h.chatCompletions(rec, httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(body)))
+	h.chatCompletions(rec, newLoopbackRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(body)))
 	if rec.Code != http.StatusOK {
 		t.Fatalf("status = %d body=%s", rec.Code, rec.Body.String())
 	}
@@ -113,7 +113,7 @@ func TestChatCompletionsCLIImageWithToolsDelta(t *testing.T) {
 
 	for i, body := range []string{turn1, turn2} {
 		rec := httptest.NewRecorder()
-		h.chatCompletions(rec, httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(body)))
+		h.chatCompletions(rec, newLoopbackRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(body)))
 		if rec.Code != http.StatusOK {
 			t.Fatalf("turn %d status = %d body=%s", i+1, rec.Code, rec.Body.String())
 		}

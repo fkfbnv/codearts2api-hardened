@@ -170,7 +170,7 @@ func TestChatCompletionsRetriesEmbeddedCodeArtsQueueLimit(t *testing.T) {
 		QueueRetryDelay: time.Millisecond, QueueMaxAttempts: 2,
 	})
 
-	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{
+	req := newLoopbackRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{
 		"model":"glm-5.2","stream":false,"messages":[{"role":"user","content":"hi"}]
 	}`))
 	rec := httptest.NewRecorder()
@@ -204,7 +204,7 @@ func TestChatCompletionsSignsBenefitHeaderForGLM53Flash(t *testing.T) {
 	p.Accounts()[0].Client = upstream.NewWithChatEndpoint(5*time.Second, upstreamServer.URL)
 	h := NewHandler(Config{Pool: p, DefaultModel: "glm-5.3-flash", MaxRotate: 1})
 
-	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{
+	req := newLoopbackRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{
 		"model":"glm-5.3-flash","stream":false,"messages":[{"role":"user","content":"hi"}]
 	}`))
 	rec := httptest.NewRecorder()
@@ -229,7 +229,7 @@ func TestModelsAdvertisesOnlyVerifiedNewCodeArtsModels(t *testing.T) {
 		t.Fatal(err)
 	}
 	h := NewHandler(Config{Pool: p})
-	req := httptest.NewRequest(http.MethodGet, "/v1/models", nil)
+	req := newLoopbackRequest(http.MethodGet, "/v1/models", nil)
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK {

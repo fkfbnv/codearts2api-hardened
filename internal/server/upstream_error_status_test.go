@@ -42,7 +42,7 @@ func TestRoleFrameThenParamInvalidReturnsHTTP400(t *testing.T) {
 	h, p := toolChoiceTestHandler(t, backend.URL)
 	body := `{"model":"GLM-5.2","messages":[{"role":"user","content":"hi"}],"stream":true}`
 	rec := httptest.NewRecorder()
-	h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(body)))
+	h.ServeHTTP(rec, newLoopbackRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(body)))
 
 	if rec.Code != http.StatusBadRequest {
 		t.Fatalf("role-frame param error should map to 400, got %d body=%s", rec.Code, rec.Body.String())
@@ -77,7 +77,7 @@ func TestRoleFrameThenContentModerationReturnsHTTP400(t *testing.T) {
 	h, p := toolChoiceTestHandler(t, backend.URL)
 	body := `{"model":"GLM-5.2","messages":[{"role":"user","content":"hi"}],"stream":true}`
 	rec := httptest.NewRecorder()
-	h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(body)))
+	h.ServeHTTP(rec, newLoopbackRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(body)))
 
 	if rec.Code != http.StatusBadRequest {
 		t.Fatalf("role-frame content moderation should map to 400, got %d body=%s", rec.Code, rec.Body.String())
@@ -112,7 +112,7 @@ func TestRoleFrameThenModelDeniedStillReturns404(t *testing.T) {
 	h, p := toolChoiceTestHandler(t, backend.URL)
 	body := `{"model":"GLM-5.2","messages":[{"role":"user","content":"hi"}],"stream":true}`
 	rec := httptest.NewRecorder()
-	h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(body)))
+	h.ServeHTTP(rec, newLoopbackRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(body)))
 
 	if rec.Code != http.StatusNotFound {
 		t.Fatalf("role-frame model denied should map to 404, got %d body=%s", rec.Code, rec.Body.String())
@@ -140,7 +140,7 @@ func TestAggregateContentModerationReturnsHTTP400(t *testing.T) {
 	h, p := toolChoiceTestHandler(t, backend.URL)
 	body := `{"model":"GLM-5.2","messages":[{"role":"user","content":"hi"}],"stream":false}`
 	rec := httptest.NewRecorder()
-	h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(body)))
+	h.ServeHTTP(rec, newLoopbackRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(body)))
 
 	if rec.Code != http.StatusBadRequest {
 		t.Fatalf("aggregate content moderation should map to 400, got %d body=%s", rec.Code, rec.Body.String())

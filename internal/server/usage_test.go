@@ -54,7 +54,7 @@ func TestChatCompletionsUsage(t *testing.T) {
 			if tc.stream {
 				stream = "true"
 			}
-			req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"glm-5.2","stream":`+stream+`,"messages":[{"role":"user","content":"hi"}]`+tc.options+`}`))
+			req := newLoopbackRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"glm-5.2","stream":`+stream+`,"messages":[{"role":"user","content":"hi"}]`+tc.options+`}`))
 			rec := httptest.NewRecorder()
 			h.ServeHTTP(rec, req)
 			if rec.Code != http.StatusOK {

@@ -9,8 +9,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"html"
 	"io"
 	"log"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -178,6 +180,9 @@ func stateFilePath(dir, name string) string {
 
 // NewHandler 构建 handler。
 func NewHandler(cfg Config) *Handler {
+	if cfg.APIKey == "" {
+		log.Printf("WARNING: APIKey is empty; unauthenticated access is restricted to loopback clients only. Configure APIKey before exposing this service.")
+	}
 	if cfg.MaxRotate <= 0 {
 		cfg.MaxRotate = 3
 	}
@@ -258,7 +263,12 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 func (h *Handler) withAuth(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		if h.cfg.APIKey != "" {
+		if h.cfg.APIKey == "" {
+			if !isLoopbackRemoteAddr(r.RemoteAddr) {
+				writeOpenAIError(w, http.StatusUnauthorized, "invalid_api_key", "API key is not configured; only loopback clients may access without authentication")
+				return
+			}
+		} else {
 			authz := r.Header.Get("Authorization")
 			const prefix = "Bearer "
 			if len(authz) < len(prefix) || !strings.EqualFold(authz[:len(prefix)], prefix) {
@@ -273,6 +283,15 @@ func (h *Handler) withAuth(next http.HandlerFunc) http.HandlerFunc {
 		}
 		next(w, r)
 	}
+}
+
+func isLoopbackRemoteAddr(remoteAddr string) bool {
+	host, _, err := net.SplitHostPort(remoteAddr)
+	if err != nil {
+		host = remoteAddr
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
 }
 
 func (h *Handler) healthz(w http.ResponseWriter, r *http.Request) {
@@ -345,12 +364,12 @@ func (h *Handler) oauthCallback(w http.ResponseWriter, r *http.Request) {
 				"并确保从生成到完成授权期间服务没有重启。</p>"
 		}
 		w.WriteHeader(http.StatusBadGateway)
-		_, _ = w.Write([]byte("<h3>换取凭证失败：" + lastErr.Error() + "</h3>" + hint))
+		_, _ = w.Write([]byte("<h3>换取凭证失败：" + html.EscapeString(lastErr.Error()) + "</h3>" + hint))
 		return
 	}
 	if err := h.saveLoginResult(tok, sess.Verifier, sess.DPoPPrivateKey); err != nil {
 		w.WriteHeader(http.StatusBadGateway)
-		_, _ = w.Write([]byte("<h3>保存账号失败：" + err.Error() + "</h3>"))
+		_, _ = w.Write([]byte("<h3>保存账号失败：" + html.EscapeString(err.Error()) + "</h3>"))
 		return
 	}
 	h.oauth.complete(sess.ID)

@@ -601,6 +601,16 @@ function setOAuthStatus(html, ok){
   el.innerHTML = html;
   el.style.color = ok === false ? "var(--bad)" : (ok === true ? "var(--ok)" : "var(--muted)");
 }
+function setOAuthStatusText(msg, ok){
+  const el = $("oauthStatus");
+  el.textContent = msg == null ? "" : String(msg);
+  el.style.color = ok === false ? "var(--bad)" : (ok === true ? "var(--ok)" : "var(--muted)");
+}
+function escapeOAuthHTML(value){
+  const el = document.createElement("div");
+  el.textContent = value == null ? "" : String(value);
+  return el.innerHTML;
+}
 function stopOAuthPoll(){
   if (oauthTimer){ clearInterval(oauthTimer); oauthTimer = null; }
 }
@@ -644,7 +654,7 @@ async function startOAuth(){
     // 立即 poll 一次（通常还是 pending）
     setTimeout(() => pollOAuth(true), 800);
   } catch (e) {
-    setOAuthStatus("发起失败: " + e.message, false);
+    setOAuthStatusText("发起失败: " + e.message, false);
     toast(e.message, false);
   } finally {
     oauthBusy = false;
@@ -667,14 +677,14 @@ async function importOAuthCallback(){
     });
     if (!data.ok) throw new Error(data.message || "回调中转失败");
     $("oauthCallbackUrl").value = "";
-    setOAuthStatus(data.message || "回调已接收，继续等待授权结果…", null);
+    setOAuthStatusText(data.message || "回调已接收，继续等待授权结果…", null);
     if (data.next_url) {
       $("oauthUrl").textContent = data.next_url;
       try { window.open(data.next_url, "_blank", "noopener,noreferrer"); } catch {}
     }
     setTimeout(() => pollOAuth(true), 500);
   } catch (e) {
-    setOAuthStatus("回调中转失败: " + e.message, false);
+    setOAuthStatusText("回调中转失败: " + e.message, false);
     toast(e.message, false);
   } finally {
     $("oauthImport").disabled = false;
@@ -691,12 +701,12 @@ async function pollOAuth(silent){
       body: JSON.stringify({session_id: oauthSessionId})
     });
     if (data.status === "pending") {
-      setOAuthStatus('<span class="spin"></span>' + (data.message || "等待浏览器完成授权…"), null);
+      setOAuthStatus('<span class="spin"></span>' + escapeOAuthHTML(data.message || "等待浏览器完成授权…"), null);
       return;
     }
     if (data.status === "done" && data.ok) {
       stopOAuthPoll();
-      setOAuthStatus("✓ " + (data.message || "登录成功"), true);
+      setOAuthStatusText("✓ " + (data.message || "登录成功"), true);
       toast(data.message || "登录成功");
       oauthSessionId = "";
       $("oauthPoll").disabled = true;
@@ -706,11 +716,11 @@ async function pollOAuth(silent){
     }
     // error
     stopOAuthPoll();
-    setOAuthStatus("✗ " + (data.message || "授权失败"), false);
+    setOAuthStatusText("✗ " + (data.message || "授权失败"), false);
     toast(data.message || "授权失败", false);
   } catch (e) {
     if (!silent) {
-      setOAuthStatus("查询失败: " + e.message, false);
+      setOAuthStatusText("查询失败: " + e.message, false);
       toast(e.message, false);
     }
   } finally {

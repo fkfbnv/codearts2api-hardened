@@ -161,7 +161,7 @@ func modelAccessTestHandler(t *testing.T, endpoint string, paths ...string) (*Ha
 func modelAccessTestChat(h *Handler, model string, stream bool) *httptest.ResponseRecorder {
 	body := fmt.Sprintf(`{"model":%q,"stream":%t,"messages":[{"role":"user","content":%q}]}`, model, stream, "hi "+model)
 	rec := httptest.NewRecorder()
-	h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(body)))
+	h.ServeHTTP(rec, newLoopbackRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(body)))
 	return rec
 }
 

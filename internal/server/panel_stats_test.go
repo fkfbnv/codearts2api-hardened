@@ -60,7 +60,7 @@ func TestStatusWriterForwardsFlush(t *testing.T) {
 func TestChatCompletionsBodyLimitStats(t *testing.T) {
 	h := NewHandler(Config{MaxBodyBytes: 16})
 	body := strings.Repeat("x", 100)
-	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(body))
+	req := newLoopbackRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(body))
 	rec := httptest.NewRecorder()
 	h.chatCompletions(rec, req)
 	if rec.Code != http.StatusRequestEntityTooLarge {
@@ -102,7 +102,7 @@ func TestAdminProbeSkipsCLIModel(t *testing.T) {
 		t.Fatal(err)
 	}
 	h := NewHandler(Config{Pool: p, CLIModels: map[string]string{"m-cli": "m-cli"}})
-	req := httptest.NewRequest(http.MethodPost, "/admin/api/probe",
+	req := newLoopbackRequest(http.MethodPost, "/admin/api/probe",
 		strings.NewReader(`{"uid":"u-probe","model":"m-cli"}`))
 	rec := httptest.NewRecorder()
 	h.adminProbe(rec, req)
@@ -114,7 +114,7 @@ func TestAdminProbeSkipsCLIModel(t *testing.T) {
 	}
 	// 未知账号 → 404。
 	rec2 := httptest.NewRecorder()
-	h.adminProbe(rec2, httptest.NewRequest(http.MethodPost, "/admin/api/probe",
+	h.adminProbe(rec2, newLoopbackRequest(http.MethodPost, "/admin/api/probe",
 		strings.NewReader(`{"uid":"nope","model":"m"}`)))
 	if rec2.Code != http.StatusNotFound {
 		t.Fatalf("unknown uid status = %d", rec2.Code)

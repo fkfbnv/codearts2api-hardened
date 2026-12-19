@@ -29,7 +29,7 @@ func TestFirstFrameModelErrorReturnsHTTP404(t *testing.T) {
 	h, _ := toolChoiceTestHandler(t, backend.URL)
 	body := `{"model":"GLM-5.2","messages":[{"role":"user","content":"hi"}],"stream":true}`
 	rec := httptest.NewRecorder()
-	h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(body)))
+	h.ServeHTTP(rec, newLoopbackRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(body)))
 
 	if rec.Code != http.StatusNotFound {
 		t.Fatalf("first-frame model error should map to 404, got %d body=%s", rec.Code, rec.Body.String())
@@ -69,7 +69,7 @@ func TestUpstream401SoftCooldownsInsteadOfDisabling(t *testing.T) {
 	h, p := toolChoiceTestHandler(t, backend.URL)
 	body := `{"model":"GLM-5.2","messages":[{"role":"user","content":"hi"}],"stream":false}`
 	rec := httptest.NewRecorder()
-	h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(body)))
+	h.ServeHTTP(rec, newLoopbackRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(body)))
 
 	total, _, disabled, _, _ := p.Stats()
 	if total == 0 {
@@ -151,7 +151,7 @@ func TestAuth0301RefreshesAndRetriesWithoutCooldown(t *testing.T) {
 
 	body := `{"model":"GLM-5.2","messages":[{"role":"user","content":"hi"}],"stream":false}`
 	rec := httptest.NewRecorder()
-	h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(body)))
+	h.ServeHTTP(rec, newLoopbackRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(body)))
 
 	if rec.Code != http.StatusOK {
 		t.Fatalf("0301 should be recovered by refresh+retry, got %d body=%s", rec.Code, rec.Body.String())
@@ -187,7 +187,7 @@ func TestMaxBodyBytesIsConfigurable(t *testing.T) {
 
 	big := `{"model":"GLM-5.2","messages":[{"role":"user","content":"` + strings.Repeat("A", 2<<20) + `"}],"max_tokens":8}`
 	rec := httptest.NewRecorder()
-	h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(big)))
+	h.ServeHTTP(rec, newLoopbackRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(big)))
 
 	if rec.Code != http.StatusRequestEntityTooLarge {
 		t.Fatalf("expected 413, got %d body=%s", rec.Code, rec.Body.String())

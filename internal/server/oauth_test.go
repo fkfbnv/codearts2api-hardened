@@ -36,7 +36,7 @@ func TestOAuthImportedCodeStoresRefreshableCredential(t *testing.T) {
 		OAuthClient: upstream.New(5 * time.Second), LoginConfig: loginCfg,
 	})
 
-	startReq := httptest.NewRequest(http.MethodPost, "/admin/api/oauth/start", bytes.NewReader([]byte("{}")))
+	startReq := newLoopbackRequest(http.MethodPost, "/admin/api/oauth/start", bytes.NewReader([]byte("{}")))
 	startReq.Header.Set("Authorization", "Bearer panel-key")
 	startRec := httptest.NewRecorder()
 	h.ServeHTTP(startRec, startReq)
@@ -52,7 +52,7 @@ func TestOAuthImportedCodeStoresRefreshableCredential(t *testing.T) {
 
 	callbackURL := "http://127.0.0.1:7866/oauth/callback?code=AUTH_CODE"
 	body, _ := json.Marshal(map[string]string{"session_id": start.SessionID, "callback_url": callbackURL})
-	importReq := httptest.NewRequest(http.MethodPost, "/admin/api/oauth/import-callback", bytes.NewReader(body))
+	importReq := newLoopbackRequest(http.MethodPost, "/admin/api/oauth/import-callback", bytes.NewReader(body))
 	importReq.Header.Set("Authorization", "Bearer panel-key")
 	importRec := httptest.NewRecorder()
 	h.ServeHTTP(importRec, importReq)
@@ -102,7 +102,7 @@ func TestOAuthDirectCallbackCompletesSessionForPanelPoll(t *testing.T) {
 		OAuthClient: upstream.New(5 * time.Second), LoginConfig: loginCfg,
 	})
 
-	startReq := httptest.NewRequest(http.MethodPost, "/admin/api/oauth/start", bytes.NewReader([]byte("{}")))
+	startReq := newLoopbackRequest(http.MethodPost, "/admin/api/oauth/start", bytes.NewReader([]byte("{}")))
 	startReq.Header.Set("Authorization", "Bearer panel-key")
 	startRec := httptest.NewRecorder()
 	h.ServeHTTP(startRec, startReq)
@@ -116,7 +116,7 @@ func TestOAuthDirectCallbackCompletesSessionForPanelPoll(t *testing.T) {
 	// The portal first sends secret + redirect without an authorization code.
 	sess := h.oauth.get(start.SessionID)
 	nextURL := "https://codearts.huaweicloud.com/portal/callback?ticket_id=" + url.QueryEscape(sess.TicketID)
-	firstReq := httptest.NewRequest(http.MethodGet, "/oauth/callback?secret=portal-secret&redirect="+url.QueryEscape(nextURL), nil)
+	firstReq := newLoopbackRequest(http.MethodGet, "/oauth/callback?secret=portal-secret&redirect="+url.QueryEscape(nextURL), nil)
 	firstRec := httptest.NewRecorder()
 	h.ServeHTTP(firstRec, firstReq)
 	if firstRec.Code != http.StatusTemporaryRedirect || firstRec.Header().Get("Location") != nextURL {
@@ -126,7 +126,7 @@ func TestOAuthDirectCallbackCompletesSessionForPanelPoll(t *testing.T) {
 		t.Fatal("first callback did not retain the portal secret for ticket polling")
 	}
 
-	callbackReq := httptest.NewRequest(http.MethodGet, "/oauth/callback?code=AUTH_CODE", nil)
+	callbackReq := newLoopbackRequest(http.MethodGet, "/oauth/callback?code=AUTH_CODE", nil)
 	callbackRec := httptest.NewRecorder()
 	h.ServeHTTP(callbackRec, callbackReq)
 	if callbackRec.Code != http.StatusOK {
@@ -134,7 +134,7 @@ func TestOAuthDirectCallbackCompletesSessionForPanelPoll(t *testing.T) {
 	}
 
 	pollBody, _ := json.Marshal(map[string]string{"session_id": start.SessionID})
-	pollReq := httptest.NewRequest(http.MethodPost, "/admin/api/oauth/poll", bytes.NewReader(pollBody))
+	pollReq := newLoopbackRequest(http.MethodPost, "/admin/api/oauth/poll", bytes.NewReader(pollBody))
 	pollReq.Header.Set("Authorization", "Bearer panel-key")
 	pollRec := httptest.NewRecorder()
 	h.ServeHTTP(pollRec, pollReq)
@@ -168,7 +168,7 @@ func TestOAuthPollDoesNotRaceAuthorizationCodeWithLegacyTicketFallback(t *testin
 		APIKey: "panel-key", AuthDir: t.TempDir(), Listen: ":7866", Pool: p,
 		OAuthClient: upstream.New(5 * time.Second), LoginConfig: loginCfg,
 	})
-	startReq := httptest.NewRequest(http.MethodPost, "/admin/api/oauth/start", bytes.NewReader([]byte("{}")))
+	startReq := newLoopbackRequest(http.MethodPost, "/admin/api/oauth/start", bytes.NewReader([]byte("{}")))
 	startReq.Header.Set("Authorization", "Bearer panel-key")
 	startRec := httptest.NewRecorder()
 	h.ServeHTTP(startRec, startReq)
@@ -179,7 +179,7 @@ func TestOAuthPollDoesNotRaceAuthorizationCodeWithLegacyTicketFallback(t *testin
 		t.Fatal(err)
 	}
 	body, _ := json.Marshal(map[string]string{"session_id": start.SessionID})
-	pollReq := httptest.NewRequest(http.MethodPost, "/admin/api/oauth/poll", bytes.NewReader(body))
+	pollReq := newLoopbackRequest(http.MethodPost, "/admin/api/oauth/poll", bytes.NewReader(body))
 	pollReq.Header.Set("Authorization", "Bearer panel-key")
 	pollRec := httptest.NewRecorder()
 	h.ServeHTTP(pollRec, pollReq)
@@ -197,7 +197,7 @@ func TestOAuthPollDoesNotRaceAuthorizationCodeWithLegacyTicketFallback(t *testin
 func TestOAuthImportContinuesRemoteLoopbackCallback(t *testing.T) {
 	h := NewHandler(Config{APIKey: "panel-key", AuthDir: t.TempDir(), Listen: ":7866"})
 
-	startReq := httptest.NewRequest(http.MethodPost, "/admin/api/oauth/start", bytes.NewReader([]byte("{}")))
+	startReq := newLoopbackRequest(http.MethodPost, "/admin/api/oauth/start", bytes.NewReader([]byte("{}")))
 	startReq.Header.Set("Authorization", "Bearer panel-key")
 	startRec := httptest.NewRecorder()
 	h.ServeHTTP(startRec, startReq)
@@ -223,7 +223,7 @@ func TestOAuthImportContinuesRemoteLoopbackCallback(t *testing.T) {
 	nextURL := "https://codearts.huaweicloud.com/portal/callback?ticket_id=" + url.QueryEscape(ticketID)
 	loopback := "http://127.0.0.1:7866/oauth/callback?secret=portal-secret&redirect=" + url.QueryEscape(nextURL)
 	body, _ := json.Marshal(map[string]string{"session_id": start.SessionID, "callback_url": loopback})
-	importReq := httptest.NewRequest(http.MethodPost, "/admin/api/oauth/import-callback", bytes.NewReader(body))
+	importReq := newLoopbackRequest(http.MethodPost, "/admin/api/oauth/import-callback", bytes.NewReader(body))
 	importReq.Header.Set("Authorization", "Bearer panel-key")
 	importRec := httptest.NewRecorder()
 	h.ServeHTTP(importRec, importReq)
@@ -254,7 +254,7 @@ func TestOAuthImportRejectsNonHuaweiContinuation(t *testing.T) {
 	nextURL := "https://example.com/steal?ticket_id=ticket"
 	loopback := "http://127.0.0.1:7866/oauth/callback?secret=portal-secret&redirect=" + url.QueryEscape(nextURL)
 	body, _ := json.Marshal(map[string]string{"session_id": sess.ID, "callback_url": loopback})
-	req := httptest.NewRequest(http.MethodPost, "/admin/api/oauth/import-callback", bytes.NewReader(body))
+	req := newLoopbackRequest(http.MethodPost, "/admin/api/oauth/import-callback", bytes.NewReader(body))
 	req.Header.Set("Authorization", "Bearer panel-key")
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
@@ -353,7 +353,7 @@ func TestOAuthCallbackTriesAllCandidateSessions(t *testing.T) {
 	h.oauth.put(&oauthSession{ID: "sc", TicketID: "tc", Secret: "sc-secret", Verifier: "wrong-newest", CreatedAt: now.Add(-time.Minute)})
 
 	// portal 实测只回传 code，没有 secret / ticket_id
-	req := httptest.NewRequest(http.MethodGet, "/oauth/callback?code=THE_CODE", nil)
+	req := newLoopbackRequest(http.MethodGet, "/oauth/callback?code=THE_CODE", nil)
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
 

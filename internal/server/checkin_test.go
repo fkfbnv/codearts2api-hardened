@@ -38,7 +38,7 @@ func TestAdminCheckinClaimsInsteadOfKeepalive(t *testing.T) {
 		{`{"uid":"u1"}`, "test-key", http.StatusOK, 1},
 		{`{}`, "test-key", http.StatusOK, 2},
 	} {
-		req := httptest.NewRequest(http.MethodPost, "/admin/api/checkin", strings.NewReader(tc.body))
+		req := newLoopbackRequest(http.MethodPost, "/admin/api/checkin", strings.NewReader(tc.body))
 		req.Header.Set("Authorization", "Bearer "+tc.key)
 		rec := httptest.NewRecorder()
 		h.ServeHTTP(rec, req)
